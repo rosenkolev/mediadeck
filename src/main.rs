@@ -72,10 +72,15 @@ fn main() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(async move {
         tokio::spawn(settings.clone().run_saver());
-        tokio::spawn(bluetooth::bluez::run(app.clone(), bluetooth.clone(), bt_rx));
+        let parts = infrastructure::bluez::Parts {
+            audio: std::sync::Arc::new(audio::phone_audio::SoundForPhones(app.clone())),
+            settings: settings.clone(),
+            bluetooth: bluetooth.clone(),
+            last_phone_file: app.data_dir.join("last_device"),
+        };
+        tokio::spawn(infrastructure::bluez::run(parts, bt_rx));
         let audio = app.clone();
         tokio::spawn(on_change(bluetooth.watch(), move || audio.notify()));
-        tokio::spawn(web::audio::run(app.clone()));
         tokio::spawn(mqtt::audio::run(app.clone()));
         tokio::spawn(mqtt::link::run(app.clone()));
         tokio::spawn(checks::run(app.clone()));
@@ -112,8 +117,16 @@ fn main() {
             let ports = gateways.clone();
             tokio::spawn(on_change(bluetooth.watch(), move || ports.iter().for_each(|gw| gw.notify())));
             tokio::spawn(share_host_id(gateways.clone()));
-            tokio::spawn(web::cec::run(gateways.clone(), main, bluetooth.clone()));
         }
+
+        let pages = web::Pages {
+            audio: web::audio::router(app.clone()),
+            tv: gateways.first().map(|main| web::cec::router(gateways.clone(), main.clone(), bluetooth.clone())),
+            dlna: settings.get().dlna.enabled.then(|| dlna::renderer::router(app.clone())),
+        };
+        let ports = gateways.clone();
+        let on_new_address = std::sync::Arc::new(move || ports.iter().for_each(|gw| gw.notify()));
+        tokio::spawn(web::serve(settings.clone(), pages, on_new_address));
 
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
         tokio::select! {

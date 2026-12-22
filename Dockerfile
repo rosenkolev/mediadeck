@@ -29,7 +29,7 @@ COPY --from=build /usr/local/bin/mediadeck /usr/local/bin/mediadeck
 ENV DATA_DIR=/data
 VOLUME /data
 # Web UI and DLNA player; the HDMI-CEC page has its own port until the two pages are one.
-EXPOSE 8780 8781
+EXPOSE 8780
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD wget -q -O /dev/null "http://127.0.0.1:${HTTP_PORT:-8780}/" || exit 1
 ENTRYPOINT ["/usr/local/bin/mediadeck"]

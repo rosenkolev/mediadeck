@@ -1,5 +1,6 @@
 //! Shared state of the gateway.
 
+use crate::application::problems::Problems;
 use crate::application::settings::SettingsService;
 use crate::cec::catalog::Model;
 use crate::domain::bluetooth::PhoneEvent;
@@ -10,37 +11,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch, Notify};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Level {
-    Error,
-    Warning,
-    Info,
-}
+pub use crate::domain::problems::{Level, Problem};
 
-/// A setup problem: the cause and the fix, shown in the web UI, the log and Home Assistant.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Problem {
-    pub id: String,
-    pub level: Level,
-    pub title: String,
-    pub detail: String,
-    pub fix: Vec<String>,
-}
-
-impl Problem {
-    pub fn new(id: &str, level: Level, title: impl Into<String>, detail: impl Into<String>) -> Problem {
-        Problem { id: id.into(), level, title: title.into(), detail: detail.into(), fix: Vec::new() }
-    }
-
-    pub fn fix(mut self, lines: &[&str]) -> Problem {
-        self.fix = lines.iter().map(|s| s.to_string()).collect();
-        self
-    }
-}
+/// Problems of the whole board: they stay when a port stops.
+const BOARD_PROBLEMS: [&str; 3] = ["root", "bluetooth", "hid"];
 
 /// Another service on the peer channel.
 #[derive(Clone, Debug, Serialize)]
@@ -65,7 +41,7 @@ pub struct App {
     pub bus: crate::cec::bus::Bus,
     pub sessions: Mutex<crate::cec::session::Sessions>,
     pub peers: Mutex<BTreeMap<String, Peer>>,
-    pub problems: Mutex<Vec<Problem>>,
+    problems: Problems,
     /// Bus events, to MQTT, sessions, the web UI and consumers inside the gateway.
     pub events: broadcast::Sender<Event>,
     /// State changed: MQTT and the web UI publish again.
@@ -95,7 +71,7 @@ impl App {
         let fixed_id = std::env::var("GATEWAY_ID").ok().filter(|s| s.chars().count() >= 8 && hdmi == 0);
         let uid = fixed_id.unwrap_or_else(|| load_uid(&data_dir));
         let short: String = uid.chars().take(8).collect();
-        let node: String = format!("bt2cec_{short}")
+        let node: String = format!("mediadeck_tv_{short}")
             .to_lowercase()
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -106,7 +82,7 @@ impl App {
         }
         let sessions = crate::cec::session::Sessions::load(&data_dir.join("sessions.json"));
         Arc::new(App {
-            base: format!("bluetooth-to-hdmi-cec/{node}"),
+            base: format!("mediadeck/{node}"),
             node,
             settings,
             key,
@@ -114,7 +90,7 @@ impl App {
             bus: crate::cec::bus::Bus::default(),
             sessions: Mutex::new(sessions),
             peers: Mutex::new(BTreeMap::new()),
-            problems: Mutex::new(Vec::new()),
+            problems: Problems::default(),
             events: broadcast::channel(256).0,
             changed: watch::channel(0).0,
             device_locks: Mutex::new(HashMap::new()),
@@ -186,7 +162,7 @@ impl App {
         crate::cec::bus::close(self);
         *self.mqtt.lock().unwrap() = None;
         *self.mqtt_broker.lock().unwrap() = None;
-        self.problems.lock().unwrap().retain(|p| p.id == "root" || p.id == "bluetooth" || p.id == "hid");
+        self.problems.retain(|p| BOARD_PROBLEMS.contains(&p.id.as_str()));
         log::info!("HDMI {}: stopped", self.hdmi + 1);
         if retire {
             tokio::spawn(crate::mqtt::cec::retire(self.clone()));
@@ -273,47 +249,33 @@ impl App {
 
     /// Add or update a setup problem. Logged once, when it appears or changes.
     pub fn set_problem(&self, p: Problem) {
-        {
-            let mut list = self.problems.lock().unwrap();
-            if list.contains(&p) {
-                return;
-            }
-            list.retain(|o| o.id != p.id);
-            list.push(p.clone());
-            list.sort_by_key(|p| p.level);
+        if self.problems.set(p) {
+            self.notify();
         }
-        let fix = if p.fix.is_empty() { String::new() } else { format!(" Fix: {}", p.fix.join(" ; ")) };
-        match p.level {
-            Level::Info => log::info!("{}: {}{fix}", p.title, p.detail),
-            _ => log::warn!("{}: {}{fix}", p.title, p.detail),
-        }
-        self.notify();
     }
 
+    /// The problem is gone.
     pub fn clear_problem(&self, id: &str) {
-        let removed = {
-            let mut list = self.problems.lock().unwrap();
-            let before = list.len();
-            list.retain(|p| p.id != id);
-            before != list.len()
-        };
-        if removed {
-            log::info!("solved: {id}");
+        self.retain_problems(|p| p.id != id);
+    }
+
+    pub fn retain_problems(&self, keep: impl Fn(&Problem) -> bool) {
+        if self.problems.retain(keep) {
             self.notify();
         }
     }
 
     pub fn problems(&self) -> Vec<Problem> {
-        self.problems.lock().unwrap().clone()
+        self.problems.all()
     }
 
     pub fn info(&self) -> crate::mqtt::peerlink::Info {
         let cfg = self.cfg();
         let url = crate::net::local_ip()
-            .map(|ip| format!("http://{}/#cec{}", std::net::SocketAddr::new(ip, cfg.web.tv_port), self.hdmi))
+            .map(|ip| format!("http://{}/tv/#cec{}", std::net::SocketAddr::new(ip, cfg.web.port), self.hdmi))
             .unwrap_or_default();
         crate::mqtt::peerlink::Info {
-            app: "bluetooth-to-hdmi-cec".into(),
+            app: "mediadeck-tv".into(),
             role: crate::mqtt::peerlink::Role::Gateway,
             node: self.node.clone(),
             base: self.base.clone(),
@@ -406,10 +368,4 @@ fn load_uid(data_dir: &std::path::Path) -> String {
     uid
 }
 
-pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-pub fn now_millis() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
-}
+pub use crate::infrastructure::clock::{now, now_millis};

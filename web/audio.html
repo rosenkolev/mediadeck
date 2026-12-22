@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Bluetooth Speaker</title>
+<title>MediaDeck</title>
 <style>
 :root{--bg:#f5f6f8;--card:#fff;--fg:#1c1f24;--mute:#6b7280;--line:#e5e7eb;--acc:#2563eb;--ok:#16a34a;--warn:#d97706;--bad:#dc2626}
 @media (prefers-color-scheme:dark){:root{--bg:#111317;--card:#1b1e24;--fg:#e8eaed;--mute:#9aa0a6;--line:#2c3038;--acc:#60a5fa;--ok:#4ade80;--warn:#fbbf24;--bad:#f87171}}
@@ -39,7 +39,7 @@ details.out summary{color:var(--fg)}details.out[open] .fields{border-top:1px sol
 </head>
 <body>
 <main>
-  <div class="row"><h1 class="grow" id="name">Bluetooth Speaker</h1><span class="pill" id="bt">…</span></div>
+  <div class="row"><h1 class="grow" id="name">MediaDeck</h1><a href="tv" class="pill">TV</a> <span class="pill" id="bt">…</span></div>
 
   <form class="card" id="login" hidden onsubmit="login(event)">
     <h2>Password</h2><div class="sub">This page needs the password set with WEB_PASSWORD.</div>
@@ -80,7 +80,7 @@ details.out summary{color:var(--fg)}details.out[open] .fields{border-top:1px sol
 
   <div class="card" id="linkCard" hidden>
     <h2>HDMI-CEC</h2>
-    <div class="sub">HDMI ports that bluetooth-to-hdmi-cec reports over MQTT. Switch on: when a phone connects or plays, the receiver (or the TV without one) turns on and switches to this board. When the phone disconnects, or after 30 minutes of silence, everything goes back as it was.</div>
+    <div class="sub">HDMI ports with TV control (HDMI-CEC), from this or another MediaDeck. Switch on: when a phone connects or plays, the receiver (or the TV without one) turns on and switches to this board. When the phone disconnects, or after 30 minutes of silence, everything goes back as it was.</div>
     <ul id="links" style="margin-top:8px"></ul>
     <div class="row" style="margin-top:14px"><button class="primary" onclick="saveLinks()">Save</button><span class="sub" id="linksSaved"></span></div>
   </div>
@@ -135,7 +135,7 @@ async function restoreVols(){await api('outputs/restore',{method:'POST'});await 
 async function media(a){await api('media/'+a,{method:'POST'})}
 async function pair(){await api($('pairbtn').dataset.open?'pair/cancel':'pair',{method:'POST'});refresh()}
 async function dev(a,act){if(act==='remove'&&!confirm('Forget this phone?'))return;await api('devices/'+a+'/'+act,{method:'POST'});setTimeout(refresh,500)}
-// The adapter's name: phones see it for the speaker and bluetooth-to-hdmi-cec alike.
+// The adapter's name: phones see it, and the TV page shows the same one.
 async function rename(){const n=prompt('Bluetooth name',cfg.name);if(!n||!n.trim())return;
   await api('bluetooth-name',{method:'POST',body:JSON.stringify({name:n.trim()})});$('c_name').textContent=n.trim()}
 async function checkAgain(){$('checkbtn').disabled=true;await api('checks',{method:'POST'});setTimeout(()=>{$('checkbtn').disabled=false;refresh()},2500)}

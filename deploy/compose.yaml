@@ -1,4 +1,4 @@
-# MediaDeck. Web UI on http://<host>:8780 (and the HDMI-CEC page on :8781 for now).
+# MediaDeck. Web page on http://<host>:8780 (the HDMI-CEC page on /tv/ for now).
 services:
   mediadeck:
     image: ghcr.io/rosenkolev/mediadeck:edge

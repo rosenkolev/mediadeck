@@ -4,7 +4,6 @@
 
 use crate::audio::app::{App, Source};
 use crate::privilege::{Privilege, RootReason};
-use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -12,87 +11,12 @@ use std::time::Duration;
 use zbus::{Connection, OwnedVariant, Variant};
 
 const DBUS_SOCKET: &str = "/run/dbus/system_bus_socket";
-const HELP: &str = "https://github.com/rosenkolev/bluetooth-to-speaker/blob/main/docs/troubleshooting.md";
 /// Other programs that receive Bluetooth audio, as system services.
 /// PipeWire and PulseAudio run in the user's session, out of sight: `bluez` sees them when
 /// a phone's stream goes to them.
 const OTHER_SINK_UNITS: [&str; 3] = ["bluealsa.service", "bluez-alsa.service", "bluealsa-aplay.service"];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Level {
-    /// Something does not work.
-    Error,
-    /// Works, but not as it should.
-    Warning,
-    /// Good to know.
-    Info,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Problem {
-    pub id: String,
-    pub level: Level,
-    pub title: String,
-    pub detail: String,
-    /// Commands or settings that fix it, one per line.
-    pub fix: Vec<String>,
-    /// Link to the troubleshooting section.
-    pub help: String,
-}
-
-impl Problem {
-    pub fn new(id: &str, level: Level, title: impl Into<String>, detail: impl Into<String>) -> Problem {
-        Problem {
-            id: id.into(),
-            level,
-            title: title.into(),
-            detail: detail.into(),
-            fix: Vec::new(),
-            help: String::new(),
-        }
-    }
-
-    pub fn fix(mut self, lines: &[&str]) -> Problem {
-        self.fix = lines.iter().map(|s| s.to_string()).collect();
-        self
-    }
-
-    pub fn fix_owned(mut self, lines: Vec<String>) -> Problem {
-        self.fix = lines;
-        self
-    }
-
-    pub fn help(mut self, anchor: &str) -> Problem {
-        self.help = format!("{HELP}#{anchor}");
-        self
-    }
-}
-
-/// A phone's audio goes to another program on the host. `id`: "other_sink" (found by the
-/// checks) or "other_sink_stream" (seen when a phone connected).
-pub fn other_sink(id: &str, device: &str, who: &str) -> Problem {
-    Problem::new(
-        id,
-        Level::Error,
-        "Another program takes the phone's audio",
-        format!(
-            "{device}: the sound goes to {who} on the host, not to this app. \
-             Only one program can be the Bluetooth speaker."
-        ),
-    )
-    .fix(&[
-        "# bluez-alsa:",
-        "sudo systemctl disable --now bluealsa bluealsa-aplay",
-        "# PipeWire (desktop): keep headsets working, stop being a speaker:",
-        "mkdir -p ~/.config/wireplumber/wireplumber.conf.d",
-        "echo 'monitor.bluez.properties = { bluez5.roles = [ a2dp_source hfp_ag hsp_ag bap_source ] }' > ~/.config/wireplumber/wireplumber.conf.d/90-no-speaker.conf",
-        "systemctl --user restart wireplumber",
-        "# PulseAudio: remove its Bluetooth module:",
-        "sudo apt remove pulseaudio-module-bluetooth",
-    ])
-    .help("another-program-takes-the-phones-audio")
-}
+pub use crate::domain::problems::{other_sink, Level, Problem};
 
 /// Runs the checks at start, every minute, and when asked (web UI "Check again").
 pub async fn run(app: Arc<App>) {
@@ -170,7 +94,7 @@ fn privilege_problems(app: &App) {
                     "The host's BlueZ allows only root (its D-Bus policy). To run as a normal user, allow user 1000:"
                         .into(),
                     vec![
-                        "echo '<busconfig><policy user=\"1000\"><allow send_destination=\"org.bluez\"/></policy></busconfig>' | sudo tee /etc/dbus-1/system.d/bluetooth-to-speaker.conf".into(),
+                        "echo '<busconfig><policy user=\"1000\"><allow send_destination=\"org.bluez\"/></policy></busconfig>' | sudo tee /etc/dbus-1/system.d/mediadeck.conf".into(),
                         "sudo systemctl reload dbus".into(),
                         "# then restart the app".into(),
                     ],

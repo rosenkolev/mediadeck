@@ -17,7 +17,7 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
     match serde_json::from_str(&text) {
         Ok(v) => Ok(Some(v)),
         Err(e) => {
-            let bad = path.with_extension(format!("json.bad-{}", unix_secs()));
+            let bad = path.with_extension(format!("json.bad-{}", crate::infrastructure::clock::now()));
             log::error!("{} is invalid ({e}); kept as {}", path.display(), bad.display());
             let _ = std::fs::rename(path, bad);
             Ok(None)
@@ -58,8 +58,4 @@ pub fn write_text(path: &Path, text: &str) -> bool {
         let _ = std::fs::remove_file(&tmp);
     }
     res.is_ok()
-}
-
-fn unix_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }

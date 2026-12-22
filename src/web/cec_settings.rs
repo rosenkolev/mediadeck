@@ -106,7 +106,7 @@ impl TvPage {
         let m = &s.mqtt;
         TvPage {
             name: s.name.clone(),
-            http: HttpView { port: s.web.tv_port, allowed_hosts: s.web.allowed_hosts.clone() },
+            http: HttpView { port: s.web.port, allowed_hosts: s.web.allowed_hosts.clone() },
             cec: CecView::from(port),
             hid: s.keys.clone(),
             bluetooth: BluetoothView {

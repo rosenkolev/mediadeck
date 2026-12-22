@@ -4,9 +4,8 @@ use crate::application::bluetooth::Command;
 use crate::audio::app::App;
 use crate::domain::settings::{safe_alsa_device, safe_alsa_mixer};
 use crate::web::audio_settings::AudioPage;
-use axum::extract::{ConnectInfo, Path, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::middleware::Next;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -15,9 +14,9 @@ use std::sync::Arc;
 
 const INDEX: &str = include_str!("../../web/audio.html");
 
-pub async fn run(app: Arc<App>) {
-    let port = app.cfg().web.port;
-    let router = Router::new()
+/// The audio page and its API.
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
         .route("/api/state", get(state))
         .route("/api/outputs", get(outputs))
@@ -33,114 +32,7 @@ pub async fn run(app: Arc<App>) {
         .route("/api/checks", post(run_checks))
         .route("/api/bluetooth-name", post(bluetooth_name))
         .route("/api/links", get(links).put(put_links))
-        .layer(axum::middleware::from_fn(web_ui_only))
-        .layer(axum::middleware::from_fn_with_state(app.clone(), password_check))
-        .with_state(app.clone());
-    let router = if app.cfg().dlna.enabled { router.merge(crate::dlna::renderer::router(app.clone())) } else { router };
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
-        Ok(l) => l,
-        Err(e) => {
-            log::error!("web UI cannot bind port {port}: {e}");
-            return;
-        }
-    };
-    log::info!("web UI on http://0.0.0.0:{port}");
-    let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
-    if let Err(e) = axum::serve(listener, service).await {
-        log::error!("web server: {e}");
-    }
-}
-
-/// Home Assistant's ingress proxy on the Supervisor network: its users are logged in already.
-const INGRESS_PROXY: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 30, 32, 2));
-
-/// With a password, every API call needs it (`Authorization: Bearer`), except through Home
-/// Assistant ingress. Ingress is known by the proxy's address, never by a header.
-async fn password_check(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
-    let settings = app.cfg();
-    let wanted = settings.web.password.as_str();
-    if wanted.is_empty() || !req.uri().path().starts_with("/api/") {
-        return next.run(req).await;
-    }
-    let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
-    let ingress = crate::infrastructure::environment::home_assistant() && peer == Some(INGRESS_PROXY);
-    // The web UI sends it percent-encoded: header values carry only ASCII.
-    let given =
-        req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    if ingress || given.is_some_and(|g| same(percent_decode(g).trim(), wanted)) {
-        return next.run(req).await;
-    }
-    (StatusCode::UNAUTHORIZED, "password required").into_response()
-}
-
-/// `%XX` escapes, as `encodeURIComponent` writes them.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |j: usize| bytes.get(j).and_then(|b| (*b as char).to_digit(16));
-        match (bytes[i], hex(i + 1), hex(i + 2)) {
-            (b'%', Some(h), Some(l)) => {
-                out.push((h * 16 + l) as u8);
-                i += 3;
-            }
-            (b, _, _) => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// Compare secrets in time that does not depend on where they differ.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// Header the web UI sends with every API call.
-const UI_HEADER: &str = "x-web-ui";
-
-/// The API serves the web UI only; Home Assistant and scripts use MQTT. Two checks, both
-/// on every call (reads too):
-/// - The `X-Web-UI` header. A browser sends a custom header to another site only after a
-///   CORS preflight, which this server never answers.
-/// - Same origin only. Browsers mark each call with `Sec-Fetch-Site`; anything but
-///   `same-origin` (another site, or a sibling host of the same site) is refused. Older
-///   browsers without it are checked by `Origin`, which must be this host. Requests through
-///   Home Assistant ingress come from the Home Assistant page and are allowed.
-///
-/// So a page on the internet cannot open pairing or remove phones through the browser of
-/// someone at home (cross-site request forgery), nor read the state.
-async fn web_ui_only(req: Request, next: Next) -> Response {
-    if !req.uri().path().starts_with("/api/") {
-        return next.run(req).await;
-    }
-    if let Err(reason) = from_web_ui(req.headers()) {
-        return (StatusCode::FORBIDDEN, reason).into_response();
-    }
-    next.run(req).await
-}
-
-fn from_web_ui(h: &HeaderMap) -> Result<(), &'static str> {
-    let text = |name: &str| h.get(name).and_then(|v| v.to_str().ok());
-    if text(UI_HEADER) != Some("1") {
-        return Err("this API serves the web UI only; use MQTT");
-    }
-    let ingress = text("x-ingress-path").is_some();
-    let same = match text("sec-fetch-site") {
-        Some(site) => site == "same-origin",
-        None => match (text("origin"), text("host")) {
-            (Some(origin), Some(host)) => ingress || origin.split("://").nth(1) == Some(host),
-            _ => true, // same-origin GET: browsers send no Origin
-        },
-    };
-    if same {
-        Ok(())
-    } else {
-        Err("only the web UI of this app may call this API")
-    }
+        .with_state(app)
 }
 
 async fn state(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
@@ -217,7 +109,7 @@ struct NameReq {
 }
 
 /// Rename the Bluetooth adapter. BlueZ keeps the name; the speaker and
-/// bluetooth-to-hdmi-cec both show it.
+/// the TV page both show it.
 async fn bluetooth_name(State(app): State<Arc<App>>, Json(req): Json<NameReq>) -> StatusCode {
     let name: String = req.name.trim().chars().take(248).collect();
     if name.is_empty() {
@@ -307,39 +199,4 @@ async fn device(State(app): State<Arc<App>>, Path((addr, action)): Path<(String,
     };
     app.bluetooth.send(cmd);
     StatusCode::NO_CONTENT
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        for (k, v) in pairs {
-            h.insert(*k, v.parse().unwrap());
-        }
-        h
-    }
-
-    #[test]
-    fn web_ui_only() {
-        let ui = ("x-web-ui", "1");
-        assert!(from_web_ui(&headers(&[ui, ("sec-fetch-site", "same-origin")])).is_ok());
-        assert!(from_web_ui(&headers(&[ui, ("origin", "http://box:8780"), ("host", "box:8780")])).is_ok());
-        assert!(from_web_ui(&headers(&[
-            ui,
-            ("origin", "http://ha:8123"),
-            ("host", "box:8780"),
-            ("x-ingress-path", "/x")
-        ]))
-        .is_ok());
-        // No header: scripts, Home Assistant REST, other sites.
-        assert!(from_web_ui(&headers(&[("sec-fetch-site", "same-origin")])).is_err());
-        assert!(from_web_ui(&headers(&[])).is_err());
-        // Other sites, also sibling hosts of the same site.
-        assert!(from_web_ui(&headers(&[ui, ("sec-fetch-site", "cross-site")])).is_err());
-        assert!(from_web_ui(&headers(&[ui, ("sec-fetch-site", "same-site")])).is_err());
-        assert!(from_web_ui(&headers(&[ui, ("sec-fetch-site", "none")])).is_err());
-        assert!(from_web_ui(&headers(&[ui, ("origin", "http://evil.example"), ("host", "box:8780")])).is_err());
-    }
 }

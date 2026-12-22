@@ -38,8 +38,6 @@ pub struct Settings {
 #[serde(default)]
 pub struct Web {
     pub port: u16,
-    /// Port of the HDMI-CEC page, until both pages are one.
-    pub tv_port: u16,
     /// Host names the web page may be opened with, besides IP addresses, localhost and *.local.
     pub allowed_hosts: Vec<String>,
     /// Never saved: it comes from the environment. Empty: no login.
@@ -178,7 +176,7 @@ impl Default for Settings {
 
 impl Default for Web {
     fn default() -> Self {
-        Web { port: 8780, tv_port: 8781, allowed_hosts: Vec::new(), password: String::new() }
+        Web { port: 8780, allowed_hosts: Vec::new(), password: String::new() }
     }
 }
 
@@ -410,7 +408,6 @@ pub fn safe_alsa_mixer(s: &str) -> bool {
 pub struct Overrides {
     pub adapter: Option<String>,
     pub web_port: Option<u16>,
-    pub tv_port: Option<u16>,
     pub web_password: Option<String>,
     pub mqtt_enabled: Option<bool>,
     pub mqtt_host: Option<String>,
@@ -442,7 +439,6 @@ impl Overrides {
         let mut s = saved.clone();
         set(&mut s.bluetooth.adapter, &self.adapter);
         set(&mut s.web.port, &self.web_port);
-        set(&mut s.web.tv_port, &self.tv_port);
         set(&mut s.web.password, &self.web_password);
         if self.mqtt_host.is_some() {
             s.mqtt.enabled = true;
@@ -461,7 +457,6 @@ impl Overrides {
         let mut s = edited.clone();
         keep(&mut s.bluetooth.adapter, &saved.bluetooth.adapter, &self.adapter);
         keep(&mut s.web.port, &saved.web.port, &self.web_port);
-        keep(&mut s.web.tv_port, &saved.web.tv_port, &self.tv_port);
         s.web.password.clear();
         let mqtt_switched = self.mqtt_enabled.is_some() || self.mqtt_host.is_some();
         if mqtt_switched {

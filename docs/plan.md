@@ -153,11 +153,28 @@ decoder interface (MPP), which upstream GStreamer does not use: video is then so
 
 ## Code
 
-One crate in layers (`domain`, `application`, `infrastructure`, adapters), plus the parts not
-split yet: `src/audio`, `bluetooth`, `dlna`, `cec`, `mqtt`, `web`. Settings are one file,
-`/data/settings.json`; values from the environment win and are never saved. The audio part and the
-HDMI-CEC part still have their own web page (8780, 8781) and MQTT client. One BlueZ session pairs
-and lists phones for both, through the `Bluetooth` handle. Without a CEC adapter at start, TV control stays off.
+One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/audio`, `cec` and
+`bluetooth` are not split yet. Done so far:
+
+- One settings file, `/data/settings.json`. Values from the environment win and are never saved.
+- One BlueZ session, in `infrastructure`, behind the `Bluetooth` handle. It reaches the sound only
+  through the `PhoneAudio` port.
+- One web server: the sound page at `/`, the TV page at `/tv`, one access check.
+- One problem list type, one clock, and one way to find the MQTT broker.
+- The sound handover rules (`domain/playback.rs`) as plain code with tests.
+- `tests/app.rs` runs the whole program without hardware and uses it through the web API.
+
+Still open:
+
+- **Two MQTT connections.** The sound and each HDMI port still connect on their own. MQTT allows one
+  offline message (last will) per connection, and Home Assistant shows each port as its own device
+  with its own availability. One connection needs one availability for all of them: a change to the
+  Home Assistant entities, best made together with the new page.
+- **The link between the sound and the TV over MQTT** (`mqtt/link.rs`). Inside one program it can be
+  direct calls, unless MediaDeck must still control a TV on another host (open question 3).
+- **`audio` and `cec` still share large state structs.** They split into handles with the audio
+  groups (phase 1), when the sound part gets its new shape anyway.
+- **Fake BlueZ, ALSA and CEC adapters** for whole-app tests with phones and a TV.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with
 one handle and black-box tests, and hardware behind real and fake adapters.
@@ -178,7 +195,8 @@ one handle and black-box tests, and hardware behind real and fake adapters.
 | `mqtt` | Home Assistant entities and commands, built on `core` | Broker |
 | `web` | The web page and its API, built on `core` | HTTP |
 
-Integration tests run the whole app with fake adapters and use it through `web` and `mqtt`.
+Integration tests run the whole app and use it through `web` and `mqtt`; with fake adapters, they
+can also play a phone and switch a TV.
 
 ## Phases
 
@@ -273,3 +291,5 @@ reporting, so a video playing on the phone matches the speaker.
 
 1. Which OS and kernel does the ROCK 5B+ run? It decides whether its video is hardware-decoded.
 2. Do the old apps have other users? If not, phase 1 can skip the config import.
+3. Must MediaDeck still control a TV on another host over MQTT? If not, the link between the sound and
+   the TV becomes direct calls, and the peer protocol can go.

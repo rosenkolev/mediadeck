@@ -1,12 +1,11 @@
-//! Web UI and JSON API (design section 12).
+//! The HDMI-CEC page and its API.
 
 use crate::application::bluetooth::{Bluetooth, Command};
 use crate::cec::gateway::App;
 use crate::domain::bluetooth::Phone;
 use crate::web::cec_settings::TvPage;
-use axum::extract::{ConnectInfo, Path, Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
-use axum::middleware::Next;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,11 +14,7 @@ use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-
-/// Home Assistant's ingress proxy on the Supervisor network.
-const INGRESS_PROXY: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 30, 32, 2));
 
 const INDEX: &str = include_str!("../../web/cec.html");
 /// BlueZ limit for an adapter name.
@@ -43,10 +38,9 @@ impl Board {
     }
 }
 
-/// One web server for the board. Each port's API is under `/cec{N}/api/...`; the board's
-/// own calls (ports, settings, pairing, the health check) are under `/api/...`.
-pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>, bluetooth: Arc<Bluetooth>) {
-    let port = main.cfg().web.tv_port;
+/// The HDMI-CEC page and its API. Each port's API is under `/cec{N}/api/...`; the board's own
+/// calls (ports, settings, pairing) are under `/api/...`.
+pub fn router(gateways: Vec<Arc<App>>, main: Arc<App>, bluetooth: Arc<Bluetooth>) -> Router {
     let board = Arc::new(Board { gateways: gateways.clone(), main, bluetooth });
     let mut router = Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
@@ -63,15 +57,7 @@ pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>, bluetooth: Arc<Bluetoo
     for app in gateways {
         router = router.nest(&format!("/cec{}", app.hdmi), gateway_routes(app));
     }
-    let router = router.layer(axum::middleware::from_fn_with_state(board, guard));
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
-        Ok(l) => l,
-        Err(e) => return log::error!("web UI cannot bind port {port}: {e}"),
-    };
-    log::info!("web UI on http://0.0.0.0:{port}");
-    if let Err(e) = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await {
-        log::error!("web server: {e}");
-    }
+    router
 }
 
 fn gateway_routes(app: Arc<App>) -> Router {
@@ -184,151 +170,6 @@ fn ok() -> Response {
 
 fn refused(error: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response()
-}
-
-async fn guard(State(board): State<Arc<Board>>, req: Request, next: Next) -> Response {
-    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let cfg = board.main.cfg();
-    let request =
-        Incoming { method: req.method(), path: req.uri().path(), query: req.uri().query(), headers: req.headers() };
-    let access = Access {
-        token: &cfg.web.password,
-        allowed_hosts: &cfg.web.allowed_hosts,
-        ingress: std::env::var("SUPERVISOR_TOKEN").is_ok(),
-        closed: board.closed(),
-    };
-    match check(&request, peer, &access) {
-        Ok(host_ip) => {
-            // The address the UI was opened with is the host's LAN address (bridge network).
-            if host_ip.is_some_and(crate::net::seen) {
-                board.gateways.iter().for_each(|a| a.notify());
-            }
-            next.run(req).await
-        }
-        Err((status, why)) => (status, why).into_response(),
-    }
-}
-
-struct Incoming<'a> {
-    method: &'a Method,
-    path: &'a str,
-    query: Option<&'a str>,
-    headers: &'a HeaderMap,
-}
-
-struct Access<'a> {
-    token: &'a str,
-    allowed_hosts: &'a [String],
-    /// Running as a Home Assistant app: the ingress proxy is trusted.
-    ingress: bool,
-    /// The board settings could not be read: the API answers only through the ingress.
-    closed: bool,
-}
-
-/// Header the web UI sends with every API call.
-const UI_HEADER: &str = "x-web-ui";
-
-/// Who may use the API (design 3.8). The API serves the web UI only; Home Assistant and
-/// other apps use MQTT.
-/// - Web UI only, same origin: every API call carries the `X-Web-UI` header (a browser
-///   sends a custom header to another site only after a CORS preflight, which this server
-///   never answers) and comes from the app's own page: `Sec-Fetch-Site: same-origin`, or,
-///   in browsers without it, an `Origin` equal to the host. The event stream cannot carry
-///   headers: it is refused when `Sec-Fetch-Site` names another site. Browsers send that
-///   header only to HTTPS and localhost, so on a LAN address over HTTP it is missing; another
-///   site still cannot read the stream (no CORS). Reads are checked too.
-/// - Home Assistant ingress: only requests from the ingress proxy's address, and only when
-///   running as a Home Assistant app. The web UI rules above still apply.
-/// - Host header: an IP address, `localhost`, `*.local` or `http.allowed_hosts`, so a web
-///   page cannot reach the API by pointing its own domain at the board (DNS rebinding).
-/// - Token: when set, every API call needs it, as `Authorization: Bearer` or, for the event
-///   stream, `?token=`.
-///
-/// Ok: the Host header's IP address, if it is one.
-fn check(r: &Incoming, peer: Option<IpAddr>, a: &Access) -> Result<Option<IpAddr>, (StatusCode, &'static str)> {
-    let text = |name: &str| r.headers.get(name).and_then(|v| v.to_str().ok());
-    let ingress = a.ingress && peer == Some(INGRESS_PROXY);
-    let api = r.path.contains("/api/");
-    if api {
-        let site = text("sec-fetch-site");
-        let events = r.method == Method::GET && r.path.ends_with("/api/events");
-        let from_ui = if events { site.is_none_or(|s| s == "same-origin") } else { text(UI_HEADER) == Some("1") };
-        if !from_ui {
-            return Err((StatusCode::FORBIDDEN, "this API serves the web UI only; use MQTT"));
-        }
-        let same_origin = match site {
-            Some(site) => site == "same-origin",
-            // Behind ingress the page is Home Assistant's, so its Origin is not our host.
-            None => ingress || text("origin").is_none_or(|o| o.split("://").nth(1) == text("host")),
-        };
-        if !same_origin {
-            return Err((StatusCode::FORBIDDEN, "only the web UI of this app may call this API"));
-        }
-    }
-    if ingress {
-        return Ok(None);
-    }
-    let host = text("host").map(host_name).unwrap_or_default();
-    let host_ip = host.parse::<IpAddr>().ok();
-    let known_host = host_ip.is_some()
-        || host.eq_ignore_ascii_case("localhost")
-        || host.to_ascii_lowercase().ends_with(".local")
-        || a.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host));
-    if !known_host {
-        return Err((StatusCode::FORBIDDEN, "unknown host name: add it to http.allowed_hosts"));
-    }
-    if api {
-        if a.closed {
-            return Err((StatusCode::SERVICE_UNAVAILABLE, "the settings file could not be read; fix it and restart"));
-        }
-        if !a.token.is_empty() {
-            let bearer =
-                text("authorization").and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| same(t, a.token));
-            let query = r
-                .query
-                .into_iter()
-                .flat_map(|q| q.split('&'))
-                .filter_map(|p| p.strip_prefix("token="))
-                .any(|t| same(&percent_decode(t), a.token));
-            if !bearer && !query {
-                return Err((StatusCode::UNAUTHORIZED, "token required"));
-            }
-        }
-    }
-    Ok(host_ip)
-}
-
-/// Compare secrets in time that does not depend on where they differ.
-fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-/// URL query value: `%XX` and `+`.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |j: usize| bytes.get(j).and_then(|b| (*b as char).to_digit(16));
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' if hex(i + 1).is_some() && hex(i + 2).is_some() => {
-                out.push((hex(i + 1).unwrap_or(0) * 16 + hex(i + 2).unwrap_or(0)) as u8);
-                i += 2;
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// "pi.local:8781" -> "pi.local", "[::1]:8781" -> "::1".
-fn host_name(host: &str) -> String {
-    match host.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default().to_string(),
-        None => host.split(':').next().unwrap_or_default().to_string(),
-    }
 }
 
 async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
@@ -467,90 +308,6 @@ async fn stop_pairing(State(board): State<Arc<Board>>) -> StatusCode {
 async fn pair(State(board): State<Arc<Board>>) -> StatusCode {
     board.bluetooth.send(Command::OpenPairing);
     StatusCode::NO_CONTENT
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
-        pairs.iter().map(|(k, v)| (axum::http::HeaderName::from_static(k), v.parse().unwrap())).collect()
-    }
-
-    fn run(
-        method: Method,
-        path: &str,
-        query: Option<&str>,
-        h: &HeaderMap,
-        peer: [u8; 4],
-        token: &str,
-    ) -> Result<(), StatusCode> {
-        let r = Incoming { method: &method, path, query, headers: h };
-        let hosts = ["tv.example.org".to_string()];
-        let a = Access { token, allowed_hosts: &hosts, ingress: true, closed: false };
-        check(&r, Some(IpAddr::from(peer)), &a).map(|_| ()).map_err(|e| e.0)
-    }
-
-    #[test]
-    fn query_token_is_decoded_and_ingress_needs_the_supervisor() {
-        let h = headers(&[("host", "192.168.1.20"), ("sec-fetch-site", "same-origin"), ("x-web-ui", "1")]);
-        let r = Incoming { method: &Method::GET, path: "/cec0/api/events", query: Some("token=a%2Bb+c"), headers: &h };
-        let a = Access { token: "a+b c", allowed_hosts: &[], ingress: false, closed: false };
-        assert!(check(&r, None, &a).is_ok());
-        let r = Incoming { method: &Method::GET, path: "/cec0/api/state", query: None, headers: &h };
-        let proxy = Some(INGRESS_PROXY);
-        assert_eq!(check(&r, proxy, &a).map_err(|e| e.0), Err(StatusCode::UNAUTHORIZED));
-        let closed = Access { token: "", allowed_hosts: &[], ingress: false, closed: true };
-        assert_eq!(check(&r, None, &closed).map_err(|e| e.0), Err(StatusCode::SERVICE_UNAVAILABLE));
-    }
-
-    #[test]
-    fn api_access_rules() {
-        let lan = [192, 168, 1, 5];
-        let ui = |host: &'static str| headers(&[("host", host), ("sec-fetch-site", "same-origin"), ("x-web-ui", "1")]);
-        let ip_host = ui("192.168.1.20:8781");
-        assert!(run(Method::GET, "/api/state", None, &ip_host, lan, "").is_ok());
-        // DNS rebinding: a foreign host name.
-        assert_eq!(
-            run(Method::GET, "/api/state", None, &ui("evil.example.com:8781"), lan, ""),
-            Err(StatusCode::FORBIDDEN)
-        );
-        assert!(run(Method::GET, "/api/state", None, &ui("tv.example.org"), lan, "").is_ok());
-        // Token: header, or query for the event stream; the old health check is no exception.
-        assert_eq!(run(Method::GET, "/api/state", None, &ip_host, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
-        assert!(run(Method::GET, "/api/events", Some("token=hunter2"), &ip_host, lan, "hunter2").is_ok());
-        assert_eq!(run(Method::GET, "/cec1/api/info", None, &ip_host, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
-        let bearer = headers(&[("host", "pi.local"), ("x-web-ui", "1"), ("authorization", "Bearer hunter2")]);
-        assert!(run(Method::POST, "/api/cmd", None, &bearer, lan, "hunter2").is_ok());
-        // A forged ingress header does not help; the ingress proxy's address does.
-        let forged = headers(&[("host", "pi.local"), ("x-web-ui", "1"), ("x-ingress-path", "/x")]);
-        assert_eq!(run(Method::GET, "/api/state", None, &forged, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
-        let ha_page = headers(&[("host", "172.30.33.1:8781"), ("x-web-ui", "1"), ("origin", "http://ha:8123")]);
-        assert!(run(Method::GET, "/api/state", None, &ha_page, [172, 30, 32, 2], "hunter2").is_ok());
-        // Web UI only: no header (scripts, Home Assistant REST) is refused, reads too.
-        for path in ["/api/info", "/cec0/api/state", "/api/pair"] {
-            let plain = headers(&[("host", "192.168.1.20:8781")]);
-            assert_eq!(run(Method::GET, path, None, &plain, lan, ""), Err(StatusCode::FORBIDDEN));
-        }
-        let no_site = headers(&[("host", "192.168.1.20:8781"), ("x-web-ui", "1")]);
-        // Plain HTTP on a LAN address: browsers send no Sec-Fetch-Site; another site is refused.
-        assert!(run(Method::GET, "/api/events", None, &no_site, lan, "").is_ok());
-        let other = headers(&[("host", "192.168.1.20:8781"), ("sec-fetch-site", "cross-site")]);
-        assert_eq!(run(Method::GET, "/api/events", None, &other, lan, ""), Err(StatusCode::FORBIDDEN));
-        assert_eq!(run(Method::GET, "/api/ports", None, &ui("pi.local"), [172, 30, 32, 2], ""), Ok(()));
-        // Same origin only: another site, a sibling host, a typed address, a foreign Origin.
-        for site in ["cross-site", "same-site", "none"] {
-            let h = headers(&[("host", "pi.local"), ("x-web-ui", "1"), ("sec-fetch-site", site)]);
-            assert_eq!(run(Method::POST, "/api/pair", None, &h, lan, ""), Err(StatusCode::FORBIDDEN));
-            assert_eq!(run(Method::GET, "/api/state", None, &h, lan, ""), Err(StatusCode::FORBIDDEN));
-        }
-        let foreign = headers(&[("host", "pi.local"), ("x-web-ui", "1"), ("origin", "http://evil.example")]);
-        assert_eq!(run(Method::POST, "/api/pair", None, &foreign, lan, ""), Err(StatusCode::FORBIDDEN));
-        let own = headers(&[("host", "[::1]:8781"), ("x-web-ui", "1"), ("origin", "http://[::1]:8781")]);
-        assert!(run(Method::POST, "/api/pair", None, &own, lan, "").is_ok());
-        // The page itself needs nothing.
-        assert!(run(Method::GET, "/", None, &headers(&[("host", "192.168.1.20")]), lan, "hunter2").is_ok());
-    }
 }
 
 #[derive(Deserialize)]

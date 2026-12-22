@@ -5,9 +5,8 @@ use std::path::Path;
 
 const OPTIONS_FILE: &str = "options.json";
 const BOARD_MODEL: &str = "/proc/device-tree/model";
-/// Home Assistant ingress expects the ports in the app's config.yaml.
+/// Home Assistant ingress expects the port in the app's config.yaml.
 const INGRESS_WEB_PORT: u16 = 8780;
-const INGRESS_TV_PORT: u16 = 8781;
 const OFF_WORDS: [&str; 4] = ["false", "0", "no", "off"];
 
 /// An environment variable; empty counts as unset, as app stores fill in blank fields.
@@ -26,7 +25,6 @@ pub fn overrides(data_dir: &Path) -> Overrides {
     Overrides {
         adapter: var("BT_ADAPTER"),
         web_port: port("HTTP_PORT", INGRESS_WEB_PORT),
-        tv_port: port("CEC_HTTP_PORT", INGRESS_TV_PORT),
         web_password: var("WEB_PASSWORD").or_else(|| app_option(data_dir, "web_password")),
         mqtt_enabled: var("MQTT_ENABLED").map(|v| !OFF_WORDS.contains(&v.to_lowercase().as_str())),
         mqtt_host: var("MQTT_HOST"),

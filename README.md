@@ -5,7 +5,8 @@ photos and video on HDMI, and TV and receiver control over HDMI-CEC.
 
 Work in progress: it replaces [bluetooth-to-speaker](https://github.com/rosenkolev/bluetooth-to-speaker)
 and [bluetooth-to-hdmi-cec](https://github.com/rosenkolev/bluetooth-to-hdmi-cec). Today both parts run
-in one program, each with its own web page; [the plan](docs/plan.md) says what comes next.
+in one program with one settings file; the sound page is at `/` and the TV page at `/tv`.
+[The plan](docs/plan.md) says what comes next.
 
 ## Run
 
@@ -19,15 +20,18 @@ Open `http://<host>:8780`.
 
 ## Code
 
+The code follows [ADR 0001](docs/adr/0001-layers-and-module-handles.md): inner layers never name
+outer ones, and `tests/architecture.rs` checks that.
+
 | Folder | Content |
 | --- | --- |
-| `src/audio` | Sound cards, output groups, volume, "Force keep HDMI ON" |
-| `src/bluetooth` | Phone audio, pairing, phones, phone keys |
-| `src/dlna` | DLNA player and its discovery |
-| `src/cec` | HDMI-CEC: one gateway per HDMI port |
-| `src/mqtt` | Home Assistant entities and the peer protocol |
-| `src/web` | Web UI and API |
-| `src/core`, `src/video` | Coming: players and groups, and video |
+| `src/domain` | Rules and plain types: settings, phones and pairing, who has the sound, problems, CEC messages |
+| `src/application` | Workflows and their ports: the settings service, the `Bluetooth` handle, problems |
+| `src/infrastructure` | I/O: files, the environment, the BlueZ session, the Supervisor, the clock |
+| `src/web`, `src/mqtt`, `src/dlna` | Adapters: the web pages and their API, Home Assistant over MQTT, the DLNA player |
+| `src/audio`, `src/cec`, `src/bluetooth` | Sound cards and streams, HDMI-CEC per HDMI port, SBC and phone keys: not split into the layers yet |
+
+`tests/app.rs` runs the whole program without hardware and uses it through the web API.
 
 ```sh
 sudo apt-get install libasound2-dev libsbc-dev   # Debian, Ubuntu

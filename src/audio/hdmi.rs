@@ -339,7 +339,7 @@ pub fn apply(app: &App, device: &str) {
         Err(e) => app.set_problem(
             Problem::new(&id, Level::Warning, "Keep HDMI on does not work", e)
                 .fix(&[
-                    "# docker-compose.yml, volumes of bluetooth-to-speaker:",
+                    "# docker-compose.yml, volumes of mediadeck:",
                     "- /sys:/host/sys",
                     "- /lib/firmware/edid:/host/firmware/edid",
                 ])

@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn command_round_trip_and_defaults() {
-        let text = r#"{"id":"a1","from":"bt2speaker_9a0c","action":"session.start","session":"speaker-main",
+        let text = r#"{"id":"a1","from":"mediadeck_9a0c","action":"session.start","session":"speaker-main",
             "targets":[{"device":"audio","power":"on","volume":40},{"device":"tv","key":{"key":"up","hold_ms":800}}]}"#;
         let cmd: Command = serde_json::from_str(text).unwrap();
         assert_eq!(cmd.action, Action::SessionStart);
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn bases() {
-        assert!(safe_base("bluetooth-to-hdmi-cec/bt2cec_1", "bluetooth-to-speaker/x"));
+        assert!(safe_base("mediadeck/mediadeck_tv_1", "mediadeck/mediadeck_1"));
         assert!(!safe_base("#", ""));
         assert!(!safe_base("a/+/b", ""));
         assert!(!safe_base("", ""));
@@ -478,7 +478,7 @@ mod tests {
 
     #[test]
     fn node_names() {
-        assert!(valid_node("bt2speaker_9a0c"));
+        assert!(valid_node("mediadeck_9a0c"));
         assert!(!valid_node("a/b"));
         assert!(!valid_node(""));
         assert!(!valid_node("Upper"));

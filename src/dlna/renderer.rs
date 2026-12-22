@@ -5,6 +5,7 @@
 use crate::application::bluetooth::Command;
 use crate::audio::app::{App, NetworkPlayback, Source};
 use crate::audio::player::{run_network, NetState};
+use crate::domain::playback::{network_takes_over, Takeover};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -60,7 +61,7 @@ async fn description(State(d): State<Arc<Dlna>>) -> Response {
 <root xmlns=\"urn:schemas-upnp-org:device-1-0\" xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">\
 <specVersion><major>1</major><minor>0</minor></specVersion><device>\
 <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\
-<friendlyName>{name}</friendlyName><manufacturer>bluetooth-to-speaker</manufacturer>\
+<friendlyName>{name}</friendlyName><manufacturer>MediaDeck</manufacturer>\
 <modelName>Bluetooth to Speaker</modelName><modelNumber>{ver}</modelNumber>\
 <dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC><UDN>uuid:{uid}</UDN><serviceList>{a}{r}{c}</serviceList>\
 </device></root>",
@@ -298,14 +299,11 @@ impl Dlna {
     fn start(self: &Arc<Self>) {
         let uri = self.media.lock().unwrap().uri.clone();
         let (lease, prev) = self.app.output.claim(Source::Network, None);
-        if let Some(p) = prev {
-            if p.source == Source::Bluetooth {
-                if let Some(dev) = p.device {
-                    self.app.bluetooth.send(Command::Preempted(dev.clone()));
-                    if self.app.cfg().audio.resume_bluetooth {
-                        *self.net.resume.lock().unwrap() = Some(dev);
-                    }
-                }
+        let resume_bluetooth = self.app.cfg().audio.resume_bluetooth;
+        if let Takeover::PausePhone { phone, resume } = network_takes_over(prev.as_ref(), resume_bluetooth) {
+            self.app.bluetooth.send(Command::Preempted(phone.clone()));
+            if resume {
+                *self.net.resume.lock().unwrap() = Some(phone);
             }
         }
         self.net.paused.store(false, Ordering::Relaxed);

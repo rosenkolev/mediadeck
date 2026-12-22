@@ -829,9 +829,9 @@ mod tests {
     #[test]
     fn origin_follows_expected_values() {
         let mut m = model();
-        m.expect(BUS, "source", json!("board"), "bt2speaker_1", 10);
+        m.expect(BUS, "source", json!("board"), "mediadeck_1", 10);
         let ev = m.on_message(&msg(4, 15, &[ACTIVE_SOURCE, 0x20, 0x00]), |_| 1);
-        assert_eq!(ev[0].origin.as_deref(), Some("bt2speaker_1"));
+        assert_eq!(ev[0].origin.as_deref(), Some("mediadeck_1"));
         let ev = m.on_message(&msg(0, 15, &[ACTIVE_SOURCE, 0x00, 0x00]), |_| 1);
         assert_eq!((ev[0].value.clone(), ev[0].origin.as_deref()), (Some(json!("tv")), Some("cec")));
     }

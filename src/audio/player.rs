@@ -4,26 +4,19 @@ use crate::application::bluetooth::Command;
 use crate::audio::app::{App, Source, Stream};
 use crate::audio::group::OutputGroup;
 use crate::bluetooth::sbc;
+use crate::domain::playback::{phone_to_resume, Owner, Sound};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-struct Owner {
-    id: u64,
-    source: Source,
-    /// Bluetooth device address for Bluetooth leases.
-    device: Option<String>,
-    stop: Arc<AtomicBool>,
-}
-
-/// Who owns the outputs. A new source stops the old one; the old source's output writers
-/// see its stop flag and free the sound cards, and the new writers retry opening them
-/// for a moment. No lock is held while playing, so a stuck source cannot block the next.
+/// Who owns the outputs (`Sound` decides). A new source stops the old one; the old source's
+/// output writers see its stop flag and free the sound cards, and the new writers retry
+/// opening them for a moment. No lock is held while playing, so a stuck source cannot block
+/// the next.
 #[derive(Default)]
 pub struct OutputArbiter {
-    owner: Mutex<Option<Owner>>,
-    next_id: AtomicU64,
+    state: Mutex<(Sound, Option<Arc<AtomicBool>>)>,
 }
 
 pub struct Lease {
@@ -37,41 +30,37 @@ impl Lease {
     }
 }
 
-pub struct Preempted {
-    pub source: Source,
-    pub device: Option<String>,
-}
-
 impl OutputArbiter {
     /// Take the output. Stops the current owner and reports who it was.
-    pub fn claim(&self, source: Source, device: Option<String>) -> (Lease, Option<Preempted>) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    pub fn claim(&self, source: Source, device: Option<String>) -> (Lease, Option<Owner>) {
         let stop = Arc::new(AtomicBool::new(false));
-        let mut owner = self.owner.lock().unwrap();
-        let prev = owner.take().map(|o| {
-            o.stop.store(true, Ordering::Relaxed);
-            Preempted { source: o.source, device: o.device }
-        });
-        *owner = Some(Owner { id, source, device, stop: stop.clone() });
-        (Lease { id, stop }, prev)
+        let mut state = self.state.lock().unwrap();
+        let (id, previous) = state.0.claim(source, device);
+        if let Some(old) = state.1.replace(stop.clone()) {
+            old.store(true, Ordering::Relaxed);
+        }
+        (Lease { id, stop }, previous)
     }
 
     pub fn release(&self, lease: &Lease) {
-        let mut owner = self.owner.lock().unwrap();
-        if owner.as_ref().map(|o| o.id) == Some(lease.id) {
-            *owner = None;
+        let mut state = self.state.lock().unwrap();
+        state.0.release(lease.id);
+        if state.0.owner().is_none() {
+            state.1 = None;
         }
     }
 
     pub fn current(&self) -> Source {
-        self.owner.lock().unwrap().as_ref().map(|o| o.source).unwrap_or(Source::Idle)
+        self.state.lock().unwrap().0.current()
     }
 
-    /// Stop whoever owns the output (used by DLNA Stop).
+    /// Stop whoever owns the output, if it is this source (used by DLNA Stop).
     pub fn stop_source(&self, source: Source) {
-        let owner = self.owner.lock().unwrap();
-        if let Some(o) = owner.as_ref().filter(|o| o.source == source) {
-            o.stop.store(true, Ordering::Relaxed);
+        let state = self.state.lock().unwrap();
+        if state.0.current() == source {
+            if let Some(stop) = &state.1 {
+                stop.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -260,16 +249,11 @@ pub fn run_network(app: Arc<App>, uri: String, net: Arc<NetState>, lease: Lease)
     // Give the phone back its music after a short pause, unless a controller queues the
     // next track meanwhile or the phone itself took the output.
     std::thread::sleep(Duration::from_secs(3));
-    match app.output.current() {
-        Source::Idle => {
-            if let Some(dev) = net.resume.lock().unwrap().take() {
-                app.bluetooth.send(Command::Resume(dev));
-            }
+    if app.output.current() != Source::Network {
+        let waiting = net.resume.lock().unwrap().take();
+        if let Some(phone) = phone_to_resume(app.output.current(), waiting) {
+            app.bluetooth.send(Command::Resume(phone));
         }
-        Source::Bluetooth => {
-            net.resume.lock().unwrap().take();
-        }
-        Source::Network => {}
     }
 }
 

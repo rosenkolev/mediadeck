@@ -1,21 +1,14 @@
 use crate::application::bluetooth::{Bluetooth, Command};
+use crate::application::problems::Problems;
 use crate::application::settings::SettingsService;
-use crate::checks::{Level, Problem};
+use crate::domain::playback::{allowed_volume, restores_default_volumes};
+use crate::domain::problems::Problem;
 use crate::domain::settings::{Output, Settings};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct Track {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub status: String,
-}
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Stream {
@@ -49,13 +42,7 @@ pub struct NetworkPlayback {
     pub state: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Source {
-    Idle,
-    Bluetooth,
-    Network,
-}
+pub use crate::domain::playback::{Source, Track};
 
 #[derive(Default, Serialize)]
 pub struct Stats {
@@ -82,7 +69,7 @@ pub struct App {
     /// User the app runs as (see `privilege`).
     pub privilege: crate::privilege::Privilege,
     /// Setup problems, most severe first (see `checks`).
-    problems: Mutex<Vec<Problem>>,
+    problems: Problems,
     /// Run the setup checks now.
     pub check_now: tokio::sync::Notify,
     /// Outputs kept open (playing silence) between streams, with their parking number.
@@ -121,7 +108,7 @@ impl App {
             outputs_gen: AtomicU64::new(0),
             idle_since: AtomicU64::new(now()),
             privilege,
-            problems: Mutex::new(Vec::new()),
+            problems: Problems::default(),
             check_now: tokio::sync::Notify::new(),
             parked: Mutex::new(None),
             park_seq: AtomicU64::new(0),
@@ -191,24 +178,9 @@ impl App {
 
     /// Add or update a setup problem. Logged once, when it appears or changes.
     pub fn set_problem(&self, p: Problem) {
-        {
-            let mut list = self.problems.lock().unwrap();
-            if let Some(old) = list.iter_mut().find(|o| o.id == p.id) {
-                if *old == p {
-                    return;
-                }
-                *old = p.clone();
-            } else {
-                list.push(p.clone());
-            }
-            list.sort_by_key(|p| p.level);
+        if self.problems.set(p) {
+            self.notify();
         }
-        let fix = if p.fix.is_empty() { String::new() } else { format!(" Fix: {}", p.fix.join(" ; ")) };
-        match p.level {
-            Level::Info => log::info!("{}: {}{fix}", p.title, p.detail),
-            _ => log::warn!("{}: {}{fix}", p.title, p.detail),
-        }
-        self.notify();
     }
 
     /// The problem is gone.
@@ -217,22 +189,13 @@ impl App {
     }
 
     pub fn retain_problems(&self, keep: impl Fn(&Problem) -> bool) {
-        let removed: Vec<Problem> = {
-            let mut list = self.problems.lock().unwrap();
-            let (kept, removed): (Vec<Problem>, Vec<Problem>) = list.drain(..).partition(|p| keep(p));
-            *list = kept;
-            removed
-        };
-        for p in &removed {
-            log::info!("solved: {}", p.title);
-        }
-        if !removed.is_empty() {
+        if self.problems.retain(keep) {
             self.notify();
         }
     }
 
     pub fn problems(&self) -> Vec<Problem> {
-        self.problems.lock().unwrap().clone()
+        self.problems.all()
     }
 
     pub fn cfg(&self) -> Arc<Settings> {
@@ -254,8 +217,7 @@ impl App {
 
     /// Set master volume. `from_bt` avoids echoing a phone change back to the phone.
     pub fn set_volume(&self, v: u8, from_bt: bool) {
-        let max = self.cfg().audio.max_volume;
-        let v = v.min(max);
+        let v = allowed_volume(v, self.cfg().audio.max_volume);
         if self.volume.swap(v, Ordering::Relaxed) == v {
             return;
         }
@@ -291,7 +253,7 @@ impl App {
     /// go back to their defaults (if enabled), so a loud evening does not carry over.
     pub fn playback_starting(&self) {
         let idle_since = self.idle_since.swap(0, Ordering::Relaxed);
-        if idle_since != 0 && now().saturating_sub(idle_since) >= 300 && self.cfg().audio.restore_default_volumes {
+        if restores_default_volumes(idle_since, now(), self.cfg().audio.restore_default_volumes) {
             log::info!("playback after a long pause: restoring default output volumes");
             self.restore_default_volumes();
         }
@@ -403,6 +365,4 @@ fn load_uid(data_dir: &std::path::Path) -> String {
     uid
 }
 
-pub fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
+pub use crate::infrastructure::clock::now;

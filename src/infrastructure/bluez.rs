@@ -4,13 +4,16 @@
 //! Uses only a unique bus name (no well-known name), so no host D-Bus policy file is needed.
 
 use crate::application::bluetooth::{Adapter, Bluetooth, Command};
-use crate::audio::app::{now, App, Source};
-use crate::audio::player::{run_bt_stream, Lease};
-use crate::checks::{Level, Problem};
+use crate::application::phone_audio::PhoneAudio;
+use crate::application::settings::SettingsService;
 use crate::domain::bluetooth::{from_avrcp, is_phone, to_avrcp, Connections, PairingWindow, Phone, QuickDrops};
+use crate::domain::playback::{Source, Track};
+use crate::domain::problems::{other_sink, Level, Problem};
+use crate::infrastructure::clock::now;
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -162,19 +165,29 @@ impl Agent {
 
 // ---------------------------------------------------------------- task
 
-pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>, mut rx: mpsc::UnboundedReceiver<Command>) {
+/// What the session works with.
+pub struct Parts {
+    pub audio: Arc<dyn PhoneAudio>,
+    pub settings: Arc<SettingsService>,
+    pub bluetooth: Arc<Bluetooth>,
+    /// Remembers the last phone that played, to connect it again at start.
+    pub last_phone_file: PathBuf,
+}
+
+pub async fn run(parts: Parts, mut rx: mpsc::UnboundedReceiver<Command>) {
     let mut first = true;
     let mut last_error = String::new();
+    let audio = &parts.audio;
     loop {
-        match session(&app, &bluetooth, &mut rx, first).await {
+        match session(&parts, &mut rx, first).await {
             Ok(()) => {
                 log::warn!("bluez went away, reconnecting");
                 last_error.clear();
-                app.check_now.notify_one(); // explain what is wrong right away
+                audio.check_setup(); // explain what is wrong right away
             }
             Err(e) => {
                 if is_access_denied(&e) {
-                    app.set_problem(
+                    audio.report(
                         Problem::new(
                             "bluez_denied",
                             Level::Error,
@@ -185,7 +198,7 @@ pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>, mut rx: mpsc::Unbound
                             ),
                         )
                         .fix(&[
-                            "echo '<busconfig><policy user=\"1000\"><allow send_destination=\"org.bluez\"/></policy></busconfig>' | sudo tee /etc/dbus-1/system.d/bluetooth-to-speaker.conf",
+                            "echo '<busconfig><policy user=\"1000\"><allow send_destination=\"org.bluez\"/></policy></busconfig>' | sudo tee /etc/dbus-1/system.d/mediadeck.conf",
                             "sudo systemctl reload dbus",
                         ])
                         .help("runs-as-root"),
@@ -196,15 +209,15 @@ pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>, mut rx: mpsc::Unbound
                 if text != last_error {
                     log::warn!("bluez session error: {text}");
                     last_error = text;
-                    app.check_now.notify_one();
+                    audio.check_setup();
                 } else {
                     log::debug!("bluez session error: {text}");
                 }
             }
         }
         first = false;
-        bluetooth.set_adapter(Adapter::default());
-        app.output.stop_source(Source::Bluetooth);
+        parts.bluetooth.set_adapter(Adapter::default());
+        audio.stop_phones();
         // Drain commands that make no sense without BlueZ.
         while rx.try_recv().is_ok() {}
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -217,8 +230,10 @@ struct Transport {
 }
 
 struct Session<'a> {
-    app: &'a Arc<App>,
+    audio: &'a Arc<dyn PhoneAudio>,
+    settings: &'a Arc<SettingsService>,
     bluetooth: &'a Arc<Bluetooth>,
+    last_phone_file: &'a Path,
     conn: Connection,
     adapter: String,
     transports: HashMap<String, Transport>,
@@ -235,13 +250,9 @@ struct Session<'a> {
     restart: Option<&'static str>,
 }
 
-async fn session(
-    app: &Arc<App>,
-    bluetooth: &Arc<Bluetooth>,
-    rx: &mut mpsc::UnboundedReceiver<Command>,
-    first: bool,
-) -> zbus::Result<()> {
-    let cfg = app.cfg();
+async fn session(parts: &Parts, rx: &mut mpsc::UnboundedReceiver<Command>, first: bool) -> zbus::Result<()> {
+    let Parts { audio, settings, bluetooth, last_phone_file } = parts;
+    let cfg = settings.get();
     let conn = Connection::system().await?;
     let adapter = format!("/org/bluez/{}", cfg.bluetooth.adapter);
 
@@ -256,8 +267,8 @@ async fn session(
     let mut owner_signals = MessageStream::for_match_rule(rule, &conn, NonZeroUsize::new(16)).await?;
 
     let objects = managed_objects(&conn).await?;
-    app.clear_problem("bluez_denied");
-    app.clear_problem("bluez");
+    audio.solve("bluez_denied");
+    audio.solve("bluez");
     if !objects.iter().any(|(p, i)| p.as_str() == adapter && i.contains_key(IF_ADAPTER)) {
         let others: Vec<String> = objects
             .iter()
@@ -285,7 +296,7 @@ async fn session(
             )
             .fix_owned(vec![format!("# set BT_ADAPTER={} (or \"adapter\" in config.json)", others[0])])
         };
-        app.set_problem(p.help("bluez-not-reachable-or-no-adapter"));
+        audio.report(p.help("bluez-not-reachable-or-no-adapter"));
         bluetooth.set_adapter(Adapter { bluez: true, ..Default::default() });
         return Err(zbus::Error::Failure(format!("adapter {adapter} not found")));
     }
@@ -294,7 +305,7 @@ async fn session(
     let powered = get_prop(&conn, &adapter, IF_ADAPTER, "Powered").await.ok().and_then(|v| v_bool(&v));
     if powered == Some(false) {
         if let Err(e) = set_prop(&conn, &adapter, IF_ADAPTER, "Powered", Variant::Bool(true)).await {
-            app.set_problem(
+            audio.report(
                 Problem::new(
                     "adapter",
                     Level::Error,
@@ -308,11 +319,11 @@ async fn session(
             return Err(e);
         }
     }
-    app.clear_problem("adapter");
+    audio.solve("adapter");
     // The Bluetooth name belongs to the adapter (BlueZ keeps it); the app only shows it and
     // changes it when asked.
     if let Some(alias) = get_prop(&conn, &adapter, IF_ADAPTER, "Alias").await.ok().and_then(|v| v_str(&v)) {
-        set_name(app, alias);
+        set_name(settings, bluetooth, alias);
     }
     set_prop(&conn, &adapter, IF_ADAPTER, "Discoverable", Variant::Bool(false)).await?;
     set_prop(&conn, &adapter, IF_ADAPTER, "Pairable", Variant::Bool(false)).await?;
@@ -343,12 +354,14 @@ async fn session(
         }
     }
 
-    log::info!("bluez ready: adapter {adapter} ({address}), name \"{}\"", app.cfg().name);
+    log::info!("bluez ready: adapter {adapter} ({address}), name \"{}\"", settings.get().name);
     bluetooth.set_adapter(Adapter { bluez: true, ready: true, address });
 
     let mut sess = Session {
-        app,
+        audio,
+        settings,
         bluetooth,
+        last_phone_file,
         conn: conn.clone(),
         adapter,
         transports: HashMap::new(),
@@ -363,7 +376,7 @@ async fn session(
     sess.connections.set(bluetooth.phones().into_iter().filter(|p| p.connected).map(|p| p.address).collect());
 
     if first && cfg.bluetooth.reconnect_on_start {
-        if let Ok(addr) = std::fs::read_to_string(app.data_dir.join("last_device")) {
+        if let Ok(addr) = std::fs::read_to_string(last_phone_file) {
             let path = sess.device_path(addr.trim());
             let conn = conn.clone();
             tokio::spawn(async move {
@@ -405,12 +418,12 @@ async fn session(
 }
 
 /// The adapter's name, as the speaker's name (Home Assistant, DLNA, the web UI).
-fn set_name(app: &App, alias: String) {
-    if alias.is_empty() || app.cfg().name == alias {
+fn set_name(settings: &SettingsService, bluetooth: &Bluetooth, alias: String) {
+    if alias.is_empty() || settings.get().name == alias {
         return;
     }
-    app.settings.update(|s| s.name = alias);
-    app.notify();
+    settings.update(|s| s.name = alias);
+    bluetooth.notify();
 }
 
 impl Session<'_> {
@@ -462,7 +475,7 @@ impl Session<'_> {
                             self.on_transport_state(&path, &state).await;
                         }
                         if let Some(v) = changed.get("Volume").and_then(v_u16) {
-                            self.app.set_volume(from_avrcp(v), true);
+                            self.audio.set_volume_from_phone(from_avrcp(v));
                         }
                     }
                     IF_DEVICE => {
@@ -481,9 +494,9 @@ impl Session<'_> {
                                 self.on_quick_drop(&addr).await;
                                 self.connections.on_disconnected(&addr);
                                 let was_active = self.bluetooth.active().as_deref() == Some(addr.as_str());
-                                if was_active && self.app.output.current() != Source::Bluetooth {
+                                if was_active && self.audio.playing() != Source::Bluetooth {
                                     self.bluetooth.set_active(None);
-                                    self.app.update_status(|s| s.track = Default::default());
+                                    self.audio.set_track(Track::default());
                                 }
                             }
                             None => {}
@@ -493,7 +506,7 @@ impl Session<'_> {
                         }
                     }
                     IF_PLAYER => {
-                        let mut track = self.app.status.lock().unwrap().track.clone();
+                        let mut track = self.audio.track();
                         if let Some(st) = changed.get("Status").and_then(v_str) {
                             track.status = st;
                         }
@@ -503,17 +516,17 @@ impl Session<'_> {
                             track.artist = t.get("Artist").cloned().unwrap_or_default();
                             track.album = t.get("Album").cloned().unwrap_or_default();
                         }
-                        self.app.update_status(|s| s.track = track);
+                        self.audio.set_track(track);
                     }
                     IF_ADAPTER => {
                         // Renamed here or on the host.
                         if let Some(alias) = changed.get("Alias").and_then(v_str) {
-                            set_name(self.app, alias);
+                            set_name(self.settings, self.bluetooth, alias);
                         }
                         // Off while the pairing window opens: our own restart of the adapter.
                         let pairing = self.bluetooth.pairing_open(now());
                         if changed.get("Powered").and_then(v_bool) == Some(false) && !pairing {
-                            self.app.set_problem(
+                            self.audio.report(
                                 Problem::new(
                                     "adapter",
                                     Level::Error,
@@ -523,7 +536,7 @@ impl Session<'_> {
                                 .fix(&["bluetoothctl power on", "# or restart this app"]),
                             );
                         } else if changed.get("Powered").and_then(v_bool) == Some(true) {
-                            self.app.clear_problem("adapter");
+                            self.audio.solve("adapter");
                         }
                     }
                     _ => {}
@@ -567,7 +580,7 @@ impl Session<'_> {
         match ev {
             EpEvent::SetConfiguration { transport, device } => {
                 log::info!("transport configured: {transport}");
-                self.app.clear_problem("other_sink_stream");
+                self.audio.solve("other_sink_stream");
                 self.transports.insert(transport.clone(), Transport { device, stop: None });
                 // The state may already be pending.
                 if let Ok(v) = get_prop(&self.conn, &transport, IF_TRANSPORT, "State").await {
@@ -576,7 +589,7 @@ impl Session<'_> {
                     }
                 }
                 // Tell the phone our volume.
-                let vol = to_avrcp(self.app.volume());
+                let vol = to_avrcp(self.audio.volume());
                 let _ = set_prop(&self.conn, &transport, IF_TRANSPORT, "Volume", Variant::U16(vol)).await;
             }
             EpEvent::ClearConfiguration { transport } => {
@@ -623,9 +636,9 @@ impl Session<'_> {
                     log::warn!("bad Acquire reply");
                     return;
                 };
-                let (lease, prev) = self.app.output.claim(Source::Bluetooth, Some(addr.clone()));
+                let (stop, prev) = self.audio.play(&addr, fd.into(), read_mtu as usize);
                 if let Some(t) = self.transports.get_mut(path) {
-                    t.stop = Some(lease.stop.clone());
+                    t.stop = Some(stop);
                 }
                 if let Some(p) = prev {
                     match (p.source, p.device) {
@@ -637,11 +650,8 @@ impl Session<'_> {
                         (src, _) => log::info!("{addr} takes output from {src:?}"),
                     }
                 }
-                let _ = std::fs::write(self.app.data_dir.join("last_device"), &addr);
+                let _ = std::fs::write(self.last_phone_file, &addr);
                 self.bluetooth.set_active(Some(addr));
-                let app = self.app.clone();
-                let fd: std::os::fd::OwnedFd = fd.into();
-                spawn_stream(app, fd, read_mtu as usize, lease);
             }
             "idle" => {
                 let stop = self.transports.get_mut(path).and_then(|t| t.stop.take());
@@ -667,7 +677,7 @@ impl Session<'_> {
             }
             let _ = call(&self.conn, &p, IF_TRANSPORT, "Release", &()).await;
         }
-        if !self.app.cfg().bluetooth.multipoint {
+        if !self.settings.get().bluetooth.multipoint {
             self.device_call(addr, IF_DEVICE, "Disconnect");
         }
     }
@@ -675,7 +685,7 @@ impl Session<'_> {
     /// A paired device connected (for example, picked in a tablet's Bluetooth menu).
     async fn on_device_connected(&mut self, addr: String) {
         let active = self.bluetooth.active();
-        let multipoint = self.app.cfg().bluetooth.multipoint;
+        let multipoint = self.settings.get().bluetooth.multipoint;
         for old in self.connections.on_connected(&addr, active.as_deref(), multipoint) {
             log::info!("{addr} connected; disconnecting {old}");
             if Some(&old) == active.as_ref() {
@@ -795,7 +805,7 @@ impl Session<'_> {
     }
 
     async fn open_pairing(&mut self) {
-        let secs = self.app.cfg().bluetooth.pairing_window_secs;
+        let secs = self.settings.get().bluetooth.pairing_window_secs;
         self.quick_drops.reset();
         // Some controllers (Realtek) stop taking new connections after a while, while they
         // still look fine. Switching the adapter off and on brings them back. Only when no
@@ -840,7 +850,7 @@ impl Session<'_> {
             }
             let addr = addr_of(&path);
             let name = self.bluetooth.phone(&addr).map(|p| p.name).unwrap_or(addr);
-            self.app.set_problem(crate::checks::other_sink(
+            self.audio.report(other_sink(
                 "other_sink_stream",
                 &name,
                 "another program (PipeWire, PulseAudio or bluez-alsa)",
@@ -854,36 +864,6 @@ impl Session<'_> {
             }
         }
     }
-}
-
-fn spawn_stream(app: Arc<App>, fd: std::os::fd::OwnedFd, mtu: usize, lease: Lease) {
-    let res = std::thread::Builder::new().name("bt-audio".into()).spawn(move || {
-        raise_priority();
-        run_bt_stream(app, fd, mtu, lease)
-    });
-    if let Err(e) = res {
-        log::error!("cannot start audio thread: {e}");
-    }
-}
-
-/// Real-time priority for the audio thread when CAP_SYS_NICE is granted; otherwise nice -10 or nothing.
-/// Real-time also needs a real-time CPU budget for the container: hosts with cgroup v2 and
-/// real-time group scheduling give containers none, so nice -10 is the usual result there.
-pub fn raise_priority() {
-    static REPORTED: std::sync::Once = std::sync::Once::new();
-    let got = unsafe {
-        // Zeroed: musl's sched_param has extra fields.
-        let mut param: libc::sched_param = std::mem::zeroed();
-        param.sched_priority = 20;
-        if libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &param) == 0 {
-            "real-time (SCHED_FIFO 20)"
-        } else if libc::setpriority(libc::PRIO_PROCESS, 0, -10) == 0 {
-            "high (nice -10; the host does not give containers real-time time)"
-        } else {
-            "normal (no SYS_NICE capability)"
-        }
-    };
-    REPORTED.call_once(|| log::info!("audio thread priority: {got}"));
 }
 
 /// Device properties that change the list of paired phones.

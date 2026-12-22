@@ -1,4 +1,4 @@
-//! Linked devices: gateways such as bluetooth-to-hdmi-cec, found over MQTT (`peerlink/+`).
+//! Linked devices: MediaDeck HDMI-CEC gateways, found over MQTT (`peerlink/+`).
 //! The speaker owns its rules ("when playback starts, turn the receiver on"); the gateway
 //! only says what its devices can do and runs commands. TV remote keys and TV volume keys
 //! from a gateway control playback and the volume.
@@ -22,7 +22,7 @@ static VOLUME_BEFORE_MUTE: AtomicU8 = AtomicU8::new(0);
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Link {
-    /// Gateway node, e.g. `bt2cec_ab12cd34`.
+    /// Gateway node, e.g. `mediadeck_tv_ab12cd34`.
     pub gateway: String,
     #[serde(deserialize_with = "lenient")]
     pub rules: Vec<Rule>,
@@ -180,7 +180,7 @@ pub struct Gateway {
 pub type Gateways = BTreeMap<String, Gateway>;
 
 pub fn node(app: &App) -> String {
-    format!("bt2speaker_{}", &app.uid[..8])
+    format!("mediadeck_{}", &app.uid[..8])
 }
 
 /// idle, playing or paused. A paused DLNA stream keeps the output but counts as paused.
@@ -237,7 +237,7 @@ pub async fn announce(app: &App, client: &AsyncClient, base: &str) {
     let ip = crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default();
     let info = Info {
         host: machine_id().await,
-        app: "bluetooth-to-speaker".into(),
+        app: "mediadeck".into(),
         role: Role::Consumer,
         node: node(app),
         base: base.into(),
@@ -528,7 +528,7 @@ mod tests {
 
     #[test]
     fn rule_config_round_trip() {
-        let text = r#"{"gateway":"bt2cec_ab12cd34","rules":[
+        let text = r#"{"gateway":"mediadeck_tv_ab12cd34","rules":[
             {"when":"playing","action":"session.start","session":"speaker-main","targets":[{"device":"audio","power":"on"}]},
             {"when":"idle","delay_secs":30,"action":"session.end","session":"speaker-main","restore":true}],
             "remote_keys":{"device":"tv","keys":["play","pause"]}}"#;
@@ -549,11 +549,11 @@ mod tests {
     #[test]
     fn gateway_base_topics() {
         use crate::mqtt::peerlink::safe_base;
-        let own = "bluetooth-to-speaker/bt2speaker_1";
-        assert!(safe_base("bluetooth-to-hdmi-cec/bt2cec_1", own));
+        let own = "mediadeck/mediadeck_1";
+        assert!(safe_base("mediadeck/mediadeck_tv_1", own));
         assert!(!safe_base("", own));
         assert!(!safe_base("#", own));
-        assert!(!safe_base("bluetooth-to-speaker", own));
-        assert!(!safe_base("bluetooth-to-speaker/bt2speaker_1/cmd", own));
+        assert!(!safe_base("mediadeck", own));
+        assert!(!safe_base("mediadeck/mediadeck_1/cmd", own));
     }
 }

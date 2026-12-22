@@ -2,41 +2,20 @@
 
 use crate::application::bluetooth::Command;
 use crate::audio::app::App;
-use crate::checks::{Level, Problem};
-use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS};
+use crate::checks::Level;
+use rumqttc::{AsyncClient, Event, Packet, QoS};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub async fn run(app: Arc<App>) {
-    let mut mqtt = app.cfg().mqtt.clone();
-    // Home Assistant add-on: take the broker from the Supervisor (Mosquitto add-on) unless
-    // another broker is set.
-    let default_host = mqtt.host == crate::domain::settings::Mqtt::default().host;
-    if !mqtt.enabled || default_host {
-        match tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
-            Some(m) => {
-                log::info!("mqtt: using the broker from the Home Assistant Supervisor");
-                mqtt.enabled = true;
-                mqtt.host = m.host;
-                mqtt.port = m.port;
-                mqtt.username = m.username;
-                mqtt.password = m.password;
-            }
-            None if !mqtt.enabled => return,
-            None => {}
-        }
-    }
-    let node = format!("bt2speaker_{}", &app.uid[..8]);
-    let base = format!("bluetooth-to-speaker/{node}");
+    let configured = app.cfg().mqtt.clone();
+    let Some(mqtt) = crate::mqtt::connection::broker(&configured, |p| app.set_problem(p)).await else { return };
+    let node = crate::mqtt::link::node(&app);
+    let base = format!("mediadeck/{node}");
     let avail = format!("{base}/availability");
 
-    let mut opts = MqttOptions::new(node.clone(), mqtt.host.clone(), mqtt.port);
-    opts.set_keep_alive(Duration::from_secs(30));
-    if !mqtt.username.is_empty() {
-        opts.set_credentials(mqtt.username.clone(), mqtt.password.clone());
-    }
-    opts.set_last_will(LastWill::new(avail.clone(), "offline", QoS::AtLeastOnce, true));
+    let opts = crate::mqtt::connection::options(&node, &mqtt, &avail);
     let (client, mut events) = AsyncClient::new(opts, 64);
     *app.mqtt.lock().unwrap() = Some((client.clone(), base.clone()));
 
@@ -113,7 +92,7 @@ pub async fn run(app: Arc<App>) {
                     continue;
                 }
                 match cmd {
-                    // "pair" and "pair_cancel": bluetooth-to-hdmi-cec and scripts.
+                    // "pair" and "pair_cancel": Home Assistant and scripts.
                     "pairing" | "pair" | "pair_cancel" => {
                         let open = if cmd == "pairing" { payload.eq_ignore_ascii_case("ON") } else { cmd == "pair" };
                         app.bluetooth.send(if open { Command::OpenPairing } else { Command::ClosePairing });
@@ -142,64 +121,12 @@ pub async fn run(app: Arc<App>) {
             Err(e) => {
                 *app.mqtt_broker.lock().unwrap() = None;
                 log::debug!("mqtt: {e}");
-                let auth = matches!(
-                    &e,
-                    rumqttc::ConnectionError::ConnectionRefused(
-                        rumqttc::ConnectReturnCode::BadUserNamePassword | rumqttc::ConnectReturnCode::NotAuthorized
-                    )
-                );
-                // MQTT is on by default: no broker is a normal setup, not an error.
-                let (level, title, fix) = if auth {
-                    (Level::Warning, "MQTT broker refuses the login", "# check MQTT_USERNAME and MQTT_PASSWORD")
-                } else {
-                    (Level::Info, "MQTT broker not found", "# set MQTT_HOST and MQTT_PORT, or MQTT_ENABLED=false")
-                };
-                app.set_problem(
-                    Problem::new(
-                        "mqtt",
-                        level,
-                        title,
-                        format!(
-                            "{}:{}: {e}. Home Assistant controls and HDMI-CEC links need an MQTT broker \
-                             (for example Mosquitto); DLNA playback works without one.",
-                            mqtt.host, mqtt.port
-                        ),
-                    )
-                    .fix(&[fix])
-                    .help("home-assistant-entities-are-missing"),
-                );
-                // Try again now and then; a broker started later is found by itself.
-                tokio::time::sleep(Duration::from_secs(if auth { 5 } else { 30 })).await;
+                let (problem, retry) = crate::mqtt::connection::failure(&e, &mqtt);
+                app.set_problem(problem);
+                tokio::time::sleep(retry).await;
             }
         }
     }
-}
-
-struct SupervisorMqtt {
-    host: String,
-    port: u16,
-    username: String,
-    password: String,
-}
-
-/// MQTT service from the Home Assistant Supervisor, when running as an add-on.
-fn supervisor_mqtt() -> Option<SupervisorMqtt> {
-    let token = std::env::var("SUPERVISOR_TOKEN").ok()?;
-    let body = ureq::get("http://supervisor/services/mqtt")
-        .set("Authorization", &format!("Bearer {token}"))
-        .timeout(Duration::from_secs(5))
-        .call()
-        .ok()?
-        .into_string()
-        .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let d = v.get("data")?;
-    Some(SupervisorMqtt {
-        host: d.get("host")?.as_str()?.to_string(),
-        port: d.get("port").and_then(|p| p.as_u64()).unwrap_or(1883) as u16,
-        username: d.get("username").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
-        password: d.get("password").and_then(|s| s.as_str()).unwrap_or_default().to_string(),
-    })
 }
 
 fn state_json(app: &App) -> String {
@@ -289,8 +216,8 @@ async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: 
     let device = json!({
         "identifiers": [node],
         "name": name,
-        "manufacturer": "bluetooth-to-speaker",
-        "model": "Bluetooth speaker",
+        "manufacturer": "MediaDeck",
+        "model": "Sound",
         "sw_version": crate::VERSION,
         "configuration_url": format!("http://{}:{}/", crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default(), app.cfg().web.port),
     });

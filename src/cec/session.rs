@@ -491,7 +491,7 @@ mod tests {
 
     fn app_with_session(last_cmd_ago: Duration) -> Arc<App> {
         let dir = std::env::temp_dir().join(format!(
-            "b2c-session-{}-{}",
+            "mediadeck-session-{}-{}",
             std::process::id(),
             crate::cec::gateway::now_millis()
         ));

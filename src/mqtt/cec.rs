@@ -1,10 +1,10 @@
 //! MQTT: the peer protocol (design section 3) and Home Assistant discovery (section 9).
 
 use crate::cec::catalog::BUS;
-use crate::cec::gateway::{App, Level, Peer, Problem};
+use crate::cec::gateway::{App, Level, Peer};
 use crate::domain::settings::Mqtt as MqttConfig;
 use crate::mqtt::peerlink::{Action, Command, Info, RepeatFilter, Target};
-use rumqttc::{AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, QoS};
+use rumqttc::{AsyncClient, Event, EventLoop, Packet, QoS};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -14,56 +14,9 @@ use std::time::{Duration, Instant};
 /// no longer offered are removed then.
 const RETAINED_WINDOW: Duration = Duration::from_secs(3);
 
-/// The broker: from the settings. As a Home Assistant app with the default host, from the
-/// Supervisor, where Mosquitto may be installed later, so keep asking. None: MQTT is off.
-async fn broker(app: &App) -> Option<MqttConfig> {
-    loop {
-        if let Ok(found) = find_broker(app).await {
-            return found;
-        }
-        app.set_problem(
-            Problem::new(
-                "mqtt",
-                Level::Info,
-                "MQTT broker not found",
-                "Home Assistant entities and the link with bluetooth-to-speaker need an MQTT broker.",
-            )
-            .fix(&["# Home Assistant: install the Mosquitto app and the MQTT integration"]),
-        );
-        tokio::time::sleep(Duration::from_secs(60)).await;
-    }
-}
-
-/// One look for the broker. Err: none yet (a Home Assistant app without Mosquitto).
-async fn find_broker(app: &App) -> Result<Option<MqttConfig>, ()> {
-    let cfg = app.cfg();
-    let default_host = cfg.mqtt.host == MqttConfig::default().host;
-    if cfg.mqtt.enabled && !default_host {
-        return Ok(Some(cfg.mqtt.clone()));
-    }
-    if let Some(m) = tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
-        log::info!("mqtt: using the broker from the Home Assistant Supervisor");
-        return Ok(Some(MqttConfig { enabled: true, discovery_prefix: cfg.mqtt.discovery_prefix.clone(), ..m }));
-    }
-    if !cfg.mqtt.enabled {
-        return Ok(None);
-    }
-    if std::env::var("SUPERVISOR_TOKEN").is_err() {
-        return Ok(Some(cfg.mqtt.clone()));
-    }
-    Err(())
-}
-
 fn connect(app: &App, mqtt: &MqttConfig) -> (AsyncClient, EventLoop) {
-    let mut opts = MqttOptions::new(app.node.clone(), mqtt.host.clone(), mqtt.port);
-    opts.set_keep_alive(Duration::from_secs(30));
-    // Clean session: commands sent while the gateway was offline never run late (design 3.1).
-    opts.set_clean_session(true);
-    if !mqtt.username.is_empty() {
-        opts.set_credentials(mqtt.username.clone(), mqtt.password.clone());
-    }
-    opts.set_last_will(LastWill::new(format!("{}/availability", app.base), "offline", QoS::AtLeastOnce, true));
-    AsyncClient::new(opts, 128)
+    let options = crate::mqtt::connection::options(&app.node, mqtt, &format!("{}/availability", app.base));
+    AsyncClient::new(options, 128)
 }
 
 /// `<prefix>/<component>/<node>/<object>/config`: every discovery config of this node.
@@ -72,7 +25,8 @@ fn own_discovery(app: &App, prefix: &str) -> String {
 }
 
 pub async fn run(app: Arc<App>) {
-    let Some(mqtt) = broker(&app).await else { return };
+    let configured = app.cfg().mqtt.clone();
+    let Some(mqtt) = crate::mqtt::connection::broker(&configured, |p| app.set_problem(p)).await else { return };
     let (client, mut eventloop) = connect(&app, &mqtt);
     *app.mqtt.lock().unwrap() = Some(client.clone());
     app.spawn(publisher(app.clone(), client.clone()));
@@ -97,31 +51,9 @@ pub async fn run(app: Arc<App>) {
             Err(e) => {
                 log::debug!("mqtt: {e}");
                 *app.mqtt_broker.lock().unwrap() = None;
-                let auth = matches!(
-                    &e,
-                    rumqttc::ConnectionError::ConnectionRefused(
-                        rumqttc::ConnectReturnCode::BadUserNamePassword | rumqttc::ConnectReturnCode::NotAuthorized
-                    )
-                );
-                // MQTT is on by default: no broker is a normal setup, not an error.
-                let (level, title, fix, wait) = if auth {
-                    (Level::Warning, "MQTT broker refuses the login", "# check MQTT_USERNAME and MQTT_PASSWORD", 5)
-                } else {
-                    (Level::Info, "MQTT broker not found", "# set MQTT_HOST and MQTT_PORT, or MQTT_ENABLED=false", 30)
-                };
-                app.set_problem(
-                    Problem::new(
-                        "mqtt",
-                        level,
-                        title,
-                        format!(
-                            "{}:{}: {e}. Home Assistant entities and the link with bluetooth-to-speaker need an MQTT broker (for example Mosquitto).",
-                            mqtt.host, mqtt.port
-                        ),
-                    )
-                    .fix(&[fix]),
-                );
-                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let (problem, retry) = crate::mqtt::connection::failure(&e, &mqtt);
+                app.set_problem(problem);
+                tokio::time::sleep(retry).await;
             }
         }
     }
@@ -130,7 +62,7 @@ pub async fn run(app: Arc<App>) {
 /// A port that is turned off: remove what an earlier run left on the broker (its peer
 /// announcement, state and Home Assistant entities), then disconnect.
 pub async fn retire(app: Arc<App>) {
-    let Ok(Some(mqtt)) = find_broker(&app).await else { return };
+    let Some(mqtt) = crate::mqtt::connection::broker_now(&app.cfg().mqtt).await else { return };
     let (client, mut eventloop) = connect(&app, &mqtt);
     let base = app.base.clone();
     let mut found: HashSet<String> = HashSet::new();
@@ -468,8 +400,8 @@ fn discovery(
     let gateway = json!({
         "identifiers": [node],
         "name": gateway_name,
-        "manufacturer": "bluetooth-to-hdmi-cec",
-        "model": "HDMI-CEC gateway",
+        "manufacturer": "MediaDeck",
+        "model": "TV control",
         "sw_version": crate::VERSION,
         "configuration_url": app.info().url,
     });
@@ -663,34 +595,13 @@ fn slug(s: &str) -> String {
 }
 
 /// MQTT broker from the Home Assistant Supervisor, when running as a Home Assistant app.
-fn supervisor_mqtt() -> Option<MqttConfig> {
-    let token = std::env::var("SUPERVISOR_TOKEN").ok()?;
-    let body = ureq::get("http://supervisor/services/mqtt")
-        .set("Authorization", &format!("Bearer {token}"))
-        .timeout(Duration::from_secs(5))
-        .call()
-        .ok()?
-        .into_string()
-        .ok()?;
-    let v: Value = serde_json::from_str(&body).ok()?;
-    let d = v.get("data")?;
-    let text = |k: &str| d.get(k).and_then(|s| s.as_str()).unwrap_or_default().to_string();
-    Some(MqttConfig {
-        host: text("host"),
-        port: d.get("port").and_then(|p| p.as_u64()).unwrap_or(1883) as u16,
-        username: text("username"),
-        password: text("password"),
-        ..Default::default()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cec::catalog::Found;
 
     fn components(controls: bool) -> (Vec<String>, bool) {
-        let dir = std::env::temp_dir().join(format!("b2c-mqtt-{}-{controls}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mediadeck-mqtt-{}-{controls}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut settings = crate::domain::settings::Settings::default();
         settings.tv.entry("p".into()).or_default().mqtt_controls = controls;
