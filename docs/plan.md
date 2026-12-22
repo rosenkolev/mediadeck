@@ -153,10 +153,32 @@ decoder interface (MPP), which upstream GStreamer does not use: video is then so
 
 ## Code
 
-One crate, by job: `src/audio`, `bluetooth`, `dlna`, `cec`, `mqtt`, `web`, and coming `core` and `video`.
-Today the audio part and the HDMI-CEC part run in one process side by side, each with its own
-settings (`/data/audio`, `/data/cec`), web page (8780, 8781) and MQTT client. The audio part pairs
+One crate in layers (`domain`, `application`, `infrastructure`, adapters), plus the parts not
+split yet: `src/audio`, `bluetooth`, `dlna`, `cec`, `mqtt`, `web`. Settings are one file,
+`/data/settings.json`; values from the environment win and are never saved. The audio part and the
+HDMI-CEC part still have their own web page (8780, 8781) and MQTT client. The audio part pairs
 phones; the HDMI-CEC part only watches them. Without a CEC adapter at start, TV control stays off.
+
+Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with
+one handle and black-box tests, and hardware behind real and fake adapters.
+
+| Micro-module | Does | Adapter |
+| --- | --- | --- |
+| `settings` | Loads, checks and saves all settings; reads the environment once | Files |
+| `core` | Decides who plays what on which player | None (pure) |
+| `bluetooth` | Pairing window, phone list, Bluetooth name | BlueZ D-Bus |
+| `a2dp` | Phone audio in, decoded to PCM (SBC) | BlueZ transport |
+| `outputs` | Plays PCM on one device: volume, delay, keep HDMI on | ALSA |
+| `groups` | Plays one stream on several outputs in sync | `outputs` |
+| `dlna` | Media renderer and discovery | UDP, HTTP |
+| `cec` | TV and receiver control: bus, device list, commands | `/dev/cec*` |
+| `keys` | Phone remote keys | evdev |
+| `video` | Shows photos and plays video | GStreamer |
+| `checks` | Finds setup problems | D-Bus, `/proc`, `/sys` |
+| `mqtt` | Home Assistant entities and commands, built on `core` | Broker |
+| `web` | The web page and its API, built on `core` | HTTP |
+
+Integration tests run the whole app with fake adapters and use it through `web` and `mqtt`.
 
 ## Phases
 
