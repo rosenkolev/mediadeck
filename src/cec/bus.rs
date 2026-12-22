@@ -6,8 +6,8 @@
 
 use crate::cec::catalog::{Found, Model, BOARD_AUDIO, PHYS_INVALID};
 use crate::cec::gateway::{App, Level, Problem};
-use crate::cec::msg::*;
 use crate::cec::sys::{self, Adapter, AdapterEvent, Msg};
+use crate::domain::cec::msg::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -178,10 +178,10 @@ impl<F: FnMut()> Drop for OnDrop<F> {
 // ---------------------------------------------------------------- sending helpers
 
 fn gap_for(app: &App, la: u8) -> u64 {
-    let cfg = app.cfg();
+    let port = app.port();
     let model = app.model.lock().unwrap();
     let vendor = model.id_of(la).and_then(|id| model.devices.get(&id).and_then(|d| d.vendor));
-    crate::cec::quirks::for_vendor(vendor, &cfg.quirks).min_gap_ms
+    crate::domain::cec::quirks::for_vendor(vendor, &port.quirks).min_gap_ms
 }
 
 pub async fn send(app: &App, to: u8, data: &[u8]) -> Result<(), CecError> {
@@ -241,6 +241,7 @@ pub async fn run(app: Arc<App>) {
 
 fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<Adapter>> {
     let cfg = app.cfg();
+    let port = app.port();
     let adapter = Adapter::open(device)?;
     let caps = adapter.caps()?;
     let mut flags = 0;
@@ -253,20 +254,20 @@ fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<Adapter>> {
     app.bus.caps.store(flags, Ordering::Relaxed);
     log::info!("CEC adapter {device}: driver {}", caps.driver());
     adapter.set_mode(sys::MODE_INITIATOR | sys::MODE_EXCL_FOLLOWER)?;
-    let own = match cfg.cec.device_type.as_str() {
+    let own = match port.device_type.as_str() {
         "recorder" => (sys::LOG_ADDR_TYPE_RECORD, sys::PRIM_DEV_RECORD),
         "tuner" => (sys::LOG_ADDR_TYPE_TUNER, sys::PRIM_DEV_TUNER),
         _ => (sys::LOG_ADDR_TYPE_PLAYBACK, sys::PRIM_DEV_PLAYBACK),
     };
     let mut types = vec![own];
-    if cfg.cec.audio_system && caps.available_log_addrs >= 2 {
+    if port.audio_system && caps.available_log_addrs >= 2 {
         types.push((sys::LOG_ADDR_TYPE_AUDIOSYSTEM, sys::PRIM_DEV_AUDIOSYSTEM));
-    } else if cfg.cec.audio_system {
+    } else if port.audio_system {
         log::warn!("the adapter can claim only one logical address: no virtual audio system");
     }
     // Silent start (design 7.1): only claim addresses; never announce a source.
-    adapter.claim(&cfg.osd_name(), &types)?;
-    if cfg.cec.monitor_all {
+    adapter.claim(&cfg.tv_name(), &types)?;
+    if port.monitor_all {
         if caps.capabilities & sys::CAP_MONITOR_ALL == 0 {
             app.set_problem(Problem::new(
                 "monitor_all",
@@ -300,10 +301,10 @@ fn on_receive(app: &Arc<App>, m: &Msg) {
         return;
     }
     log::debug!("CEC rx {:x?}", &m.msg[..(m.len as usize).min(16)]);
-    let cfg = app.cfg();
+    let port = app.port();
     let (events, answers, mut to_probe) = {
         let mut model = app.model.lock().unwrap();
-        let events = model.on_message(m, |v| crate::cec::quirks::for_vendor(v, &cfg.quirks).power_debounce);
+        let events = model.on_message(m, |v| crate::domain::cec::quirks::for_vendor(v, &port.quirks).power_debounce);
         let answers = answers(&model, m);
         let from = m.initiator();
         let unknown = from != LA_BROADCAST && !model.own_las.contains(&from) && model.id_of(from).is_none();
@@ -414,7 +415,7 @@ fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
     let log_addrs = adapter.log_addrs().ok();
     let las = log_addrs.as_ref().map(|l| l.claimed()).unwrap_or_default();
     let primary = log_addrs.as_ref().and_then(|l| l.primary());
-    let cfg = app.cfg();
+    let port = app.port();
     let caps = app.bus.caps.load(Ordering::Relaxed);
     let (substitute, was_valid, had_las) = {
         let mut model = app.model.lock().unwrap();
@@ -436,7 +437,7 @@ fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
         model.own_la = primary;
         // Adapters that take a physical address from userspace: the configured one always,
         // else the last one read while the TV is off.
-        let configured = parse_phys(&cfg.cec.physical_address);
+        let configured = parse_phys(&port.physical_address);
         let wanted = configured.filter(|&c| c != phys).or(model.learned.last_phys.filter(|_| phys == PHYS_INVALID));
         let substitute = (caps & CAPS_PHYS_ADDR != 0 && !own_echo).then_some(wanted).flatten();
         (substitute, was_valid, had_las)
@@ -554,9 +555,9 @@ async fn poll_power(app: Arc<App>) {
     let mut round = 0u64;
     loop {
         round = round.wrapping_add(1);
-        let cfg = app.cfg();
-        tokio::time::sleep(Duration::from_secs(cfg.cec.power_poll_secs)).await;
-        for id in &cfg.cec.power_poll {
+        let port = app.port();
+        tokio::time::sleep(Duration::from_secs(port.power_poll_secs)).await;
+        for id in &port.power_poll {
             let (la, misses) = {
                 let model = app.model.lock().unwrap();
                 (model.la_of(id), model.devices.get(id).map(|d| d.live.misses).unwrap_or(0))
@@ -651,12 +652,12 @@ async fn monitor(app: Arc<App>, device: String) {
         let to = m.destination();
         let ours = to == LA_BROADCAST || app.model.lock().unwrap().own_las.contains(&to);
         if !ours && !m.is_tx_result() {
-            let cfg = app.cfg();
+            let port = app.port();
             let events = app
                 .model
                 .lock()
                 .unwrap()
-                .on_message(&m, |v| crate::cec::quirks::for_vendor(v, &cfg.quirks).power_debounce);
+                .on_message(&m, |v| crate::domain::cec::quirks::for_vendor(v, &port.quirks).power_debounce);
             app.emit(events);
         }
     }

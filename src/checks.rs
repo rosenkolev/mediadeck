@@ -316,7 +316,7 @@ async fn check_firewall(app: &App, conn: &Connection) {
         app.clear_problem("firewall");
         return;
     }
-    let http = app.cfg().http_port;
+    let http = app.cfg().web.port;
     let Some(iface) = crate::net::local_ip().and_then(crate::net::interface_of) else { return };
     let zone =
         match dbus_call(conn, FW, PATH, "org.fedoraproject.FirewallD1.zone", "getZoneOfInterface", &(iface.as_str(),))
@@ -415,14 +415,14 @@ fn port_in(spec: &str, port: u16) -> bool {
 
 fn check_data_dir(app: &App) {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    if let Some(e) = crate::audio::config::UNREADABLE.lock().unwrap().clone() {
+    if let Some(e) = app.settings.unreadable() {
         app.set_problem(
             Problem::new(
                 "data",
                 Level::Error,
                 "Settings cannot be read",
                 format!(
-                    "config.json in the data folder belongs to another user ({e}). The app uses default settings and \
+                    "settings.json in the data folder belongs to another user ({e}). The app uses default settings and \
                      does not save, so your settings stay safe. Give the folder to the app's user, then restart the app."
                 ),
             )
@@ -498,7 +498,7 @@ fn check_sound(app: &App, full: bool) {
     if app.output.current() != Source::Idle || app.outputs_parked() {
         return;
     }
-    let outputs = app.cfg().outputs;
+    let outputs = app.cfg().audio.outputs.clone();
     let known: Vec<String> = app.problems().into_iter().map(|p| p.id).filter(|id| id.starts_with("output:")).collect();
     let mut seen = Vec::new();
     for o in outputs.iter().filter(|o| o.enabled) {

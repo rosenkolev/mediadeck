@@ -1,9 +1,10 @@
-use crate::audio::config::Config;
+use crate::application::settings::SettingsService;
 use crate::checks::{Level, Problem};
+use crate::domain::settings::{Output, Settings};
 use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 
@@ -100,7 +101,7 @@ pub struct App {
     pub data_dir: PathBuf,
     /// Stable id of this installation (MQTT node id, DLNA UDN).
     pub uid: String,
-    pub cfg: RwLock<Config>,
+    pub settings: Arc<SettingsService>,
     pub status: Mutex<Status>,
     pub volume: AtomicU8,
     /// Unix seconds when the pairing window closes (0 = closed).
@@ -113,9 +114,6 @@ pub struct App {
     pub outputs_gen: AtomicU64,
     /// Unix seconds since the output went idle (0 = playing).
     pub idle_since: AtomicU64,
-    /// Settings changed and not yet written (see `save_config`).
-    config_dirty: AtomicBool,
-    save_requested: tokio::sync::Notify,
     /// User the app runs as (see `privilege`).
     pub privilege: crate::privilege::Privilege,
     /// Setup problems, most severe first (see `checks`).
@@ -127,6 +125,8 @@ pub struct App {
     park_seq: AtomicU64,
     /// Gateways found on the peer channel (see `link`).
     pub gateways: Mutex<crate::mqtt::link::Gateways>,
+    /// Linked gateways and their rules (see `link`).
+    pub links: Mutex<Vec<crate::mqtt::link::Link>>,
     /// MQTT client and base topic, once connected.
     pub mqtt: Mutex<Option<(rumqttc::AsyncClient, String)>>,
     /// The broker ("host:port") while connected.
@@ -146,17 +146,18 @@ pub fn from_avrcp(v: u16) -> u8 {
 impl App {
     pub fn new(
         data_dir: PathBuf,
-        cfg: Config,
+        settings: Arc<SettingsService>,
         privilege: crate::privilege::Privilege,
     ) -> (Arc<App>, mpsc::UnboundedReceiver<BtCmd>) {
         let (bt_tx, bt_rx) = mpsc::unbounded_channel();
         let (changed, _) = watch::channel(0);
         let uid = load_uid(&data_dir);
+        let links = Mutex::new(crate::mqtt::link::load_links(&data_dir));
         let app = Arc::new(App {
             data_dir,
             uid,
-            volume: AtomicU8::new(cfg.volume),
-            cfg: RwLock::new(cfg),
+            volume: AtomicU8::new(settings.get().audio.volume),
+            settings,
             status: Mutex::new(Status::default()),
             pairing_until: AtomicU64::new(0),
             stats: Stats::default(),
@@ -165,14 +166,13 @@ impl App {
             output: crate::audio::player::OutputArbiter::default(),
             outputs_gen: AtomicU64::new(0),
             idle_since: AtomicU64::new(now()),
-            config_dirty: AtomicBool::new(false),
-            save_requested: tokio::sync::Notify::new(),
             privilege,
             problems: Mutex::new(Vec::new()),
             check_now: tokio::sync::Notify::new(),
             parked: Mutex::new(None),
             park_seq: AtomicU64::new(0),
             gateways: Mutex::new(Default::default()),
+            links,
             mqtt: Mutex::new(None),
             mqtt_broker: Mutex::new(None),
         });
@@ -282,8 +282,8 @@ impl App {
         self.problems.lock().unwrap().clone()
     }
 
-    pub fn cfg(&self) -> Config {
-        self.cfg.read().unwrap().clone()
+    pub fn cfg(&self) -> Arc<Settings> {
+        self.settings.get()
     }
 
     pub fn notify(&self) {
@@ -309,7 +309,7 @@ impl App {
 
     /// Set master volume. `from_bt` avoids echoing a phone change back to the phone.
     pub fn set_volume(&self, v: u8, from_bt: bool) {
-        let max = self.cfg.read().unwrap().max_volume;
+        let max = self.cfg().audio.max_volume;
         let v = v.min(max);
         if self.volume.swap(v, Ordering::Relaxed) == v {
             return;
@@ -317,33 +317,20 @@ impl App {
         if !from_bt {
             let _ = self.bt_tx.send(BtCmd::VolumeChanged(v));
         }
-        {
-            let mut cfg = self.cfg.write().unwrap();
-            cfg.volume = v;
-        }
+        self.settings.update(|s| s.audio.volume = v);
         self.notify();
-        self.save_config();
     }
 
     /// Current volume of one output (0..100); 100 if unknown.
     pub fn output_volume(&self, device: &str) -> u8 {
-        let cfg = self.cfg.read().unwrap();
-        cfg.outputs.iter().find(|o| o.device == device).map(|o| o.volume).unwrap_or(100)
+        self.cfg().audio.output(device).map(|o| o.volume).unwrap_or(100)
     }
 
     /// Set one output's volume. Takes effect within ~50 ms; no reopen needed.
     pub fn set_output_volume(&self, device: &str, volume: u8) -> bool {
-        let found = {
-            let mut cfg = self.cfg.write().unwrap();
-            match cfg.outputs.iter_mut().find(|o| o.device == device) {
-                Some(o) => {
-                    o.volume = volume.min(100);
-                    true
-                }
-                None => false,
-            }
-        };
+        let found = self.cfg().audio.output(device).is_some();
         if found {
+            self.settings.update(|s| s.audio.output_mut(device).into_iter().for_each(|o| o.volume = volume));
             self.notify();
         }
         found
@@ -351,12 +338,7 @@ impl App {
 
     /// Put every output back to its default volume.
     pub fn restore_default_volumes(&self) {
-        {
-            let mut cfg = self.cfg.write().unwrap();
-            for o in cfg.outputs.iter_mut() {
-                o.volume = o.default_volume;
-            }
-        }
+        self.settings.update(|s| s.audio.outputs.iter_mut().for_each(|o| o.volume = o.default_volume));
         self.notify();
     }
 
@@ -364,10 +346,9 @@ impl App {
     /// go back to their defaults (if enabled), so a loud evening does not carry over.
     pub fn playback_starting(&self) {
         let idle_since = self.idle_since.swap(0, Ordering::Relaxed);
-        if idle_since != 0 && now().saturating_sub(idle_since) >= 300 && self.cfg().restore_default_volumes {
+        if idle_since != 0 && now().saturating_sub(idle_since) >= 300 && self.cfg().audio.restore_default_volumes {
             log::info!("playback after a long pause: restoring default output volumes");
             self.restore_default_volumes();
-            self.save_config();
         }
     }
 
@@ -379,74 +360,31 @@ impl App {
     }
 
     /// Replace the output list; playing streams switch within a moment.
-    pub fn set_outputs(&self, outputs: Vec<crate::audio::config::OutputCfg>) {
-        // Volume-only changes apply live; anything else reopens the outputs.
-        let strip = |v: &[crate::audio::config::OutputCfg]| -> Vec<crate::audio::config::OutputCfg> {
-            v.iter()
-                .cloned()
-                .map(|mut o| {
-                    o.volume = 0;
-                    o.default_volume = 0;
-                    o.name.clear();
-                    o
-                })
-                .collect()
-        };
-        let reopen = {
-            let mut cfg = self.cfg.write().unwrap();
-            if cfg.outputs == outputs {
-                return;
-            }
-            let reopen = strip(&cfg.outputs) != strip(&outputs);
-            cfg.outputs = outputs;
-            cfg.sanitize();
-            reopen
-        };
-        if reopen {
-            // An output turned on or off: its HDMI port follows "Keep HDMI on".
-            crate::audio::hdmi::sync(self);
+    pub fn set_outputs(&self, outputs: Vec<Output>) {
+        let old = self.cfg().audio.outputs.clone();
+        if old == outputs {
+            return;
         }
-        if reopen {
-            self.outputs_gen.fetch_add(1, Ordering::Relaxed);
-            self.evict_parked(); // kept open with the old settings
-            self.update_status(|s| s.outputs.clear());
-        } else {
+        self.settings.update(|s| s.audio.outputs = outputs);
+        let new = &self.cfg().audio.outputs;
+        let reopen = old.len() != new.len() || old.iter().zip(new).any(|(a, b)| !a.same_device_setup(b));
+        if !reopen {
             self.notify();
+            return;
         }
+        // An output turned on or off: its HDMI port follows "Keep HDMI on".
+        crate::audio::hdmi::sync(self);
+        self.outputs_gen.fetch_add(1, Ordering::Relaxed);
+        self.evict_parked(); // kept open with the old settings
+        self.update_status(|s| s.outputs.clear());
     }
 
     /// Turn one output on or off.
     pub fn enable_output(&self, device: &str, on: bool) {
-        let mut outs = self.cfg().outputs;
-        if let Some(o) = outs.iter_mut().find(|o| o.device == device) {
+        let mut outputs = self.cfg().audio.outputs.clone();
+        if let Some(o) = outputs.iter_mut().find(|o| o.device == device) {
             o.enabled = on;
-            self.set_outputs(outs);
-            self.save_config();
-        }
-    }
-
-    /// Ask for the settings to be saved. The saver task writes them a moment later, so a
-    /// dragged slider causes one write instead of dozens (SD cards wear out).
-    pub fn save_config(&self) {
-        self.config_dirty.store(true, Ordering::Relaxed);
-        self.save_requested.notify_one();
-    }
-
-    /// Write pending settings now (blocking file I/O).
-    pub fn flush_config(&self) {
-        if self.config_dirty.swap(false, Ordering::Relaxed) {
-            let cfg = self.cfg();
-            cfg.save(&self.data_dir);
-        }
-    }
-
-    /// Background task: writes settings at most every 2 seconds.
-    pub async fn run_saver(self: Arc<Self>) {
-        loop {
-            self.save_requested.notified().await;
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            let app = self.clone();
-            let _ = tokio::task::spawn_blocking(move || app.flush_config()).await;
+            self.set_outputs(outputs);
         }
     }
 
@@ -460,13 +398,13 @@ impl App {
             "volume": self.volume(),
             "source": self.output.current(),
             "pairing_secs_left": self.pairing_secs_left(),
-            "outputs": cfg.outputs.iter().map(|o| serde_json::json!({
+            "outputs": cfg.audio.outputs.iter().map(|o| serde_json::json!({
                 "device": o.device, "name": o.name, "enabled": o.enabled, "volume": o.volume,
             })).collect::<Vec<_>>(),
             "status": status,
             "problems": self.problems(),
             "mqtt": { "enabled": cfg.mqtt.enabled, "broker": self.mqtt_broker.lock().unwrap().clone() },
-            "password": !crate::web::audio::password().is_empty(),
+            "password": !cfg.web.password.is_empty(),
             "stats": {
                 "packets": self.stats.packets.load(Ordering::Relaxed),
                 "decode_errors": self.stats.decode_errors.load(Ordering::Relaxed),

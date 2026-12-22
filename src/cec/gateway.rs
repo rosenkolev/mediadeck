@@ -1,13 +1,14 @@
 //! Shared state of the gateway.
 
+use crate::application::settings::SettingsService;
 use crate::cec::catalog::Model;
-use crate::cec::config::Config;
+use crate::domain::settings::{Settings, TvPort};
 use crate::mqtt::peerlink::Event;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch, Notify};
 
@@ -58,8 +59,9 @@ pub struct App {
     pub data_dir: PathBuf,
     pub node: String,
     pub base: String,
-    /// Shared, so reading the settings (on every CEC frame) never copies them.
-    cfg: RwLock<Arc<Config>>,
+    settings: Arc<SettingsService>,
+    /// This port in the settings.
+    pub key: String,
     pub model: Mutex<Model>,
     pub bus: crate::cec::bus::Bus,
     pub sessions: Mutex<crate::cec::session::Sessions>,
@@ -97,7 +99,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(hdmi: u32, device: String, data_dir: PathBuf, cfg: Config) -> Arc<App> {
+    pub fn new(hdmi: u32, device: String, key: String, data_dir: PathBuf, settings: Arc<SettingsService>) -> Arc<App> {
         let fixed_id = std::env::var("GATEWAY_ID").ok().filter(|s| s.chars().count() >= 8 && hdmi == 0);
         let uid = fixed_id.unwrap_or_else(|| load_uid(&data_dir));
         let short: String = uid.chars().take(8).collect();
@@ -107,14 +109,15 @@ impl App {
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
             .collect();
         let mut model = Model::load(&data_dir.join("devices.json"));
-        if cfg.cec.audio_system {
+        if settings.get().tv_port(&key).audio_system {
             model.devices.insert(crate::cec::catalog::BOARD_AUDIO.into(), crate::cec::catalog::board_audio());
         }
         let sessions = crate::cec::session::Sessions::load(&data_dir.join("sessions.json"));
         Arc::new(App {
             base: format!("bluetooth-to-hdmi-cec/{node}"),
             node,
-            cfg: RwLock::new(Arc::new(cfg)),
+            settings,
+            key,
             model: Mutex::new(model),
             bus: crate::cec::bus::Bus::default(),
             sessions: Mutex::new(sessions),
@@ -165,7 +168,7 @@ impl App {
         }
         {
             let mut model = self.model.lock().unwrap();
-            if self.cfg().cec.audio_system {
+            if self.port().audio_system {
                 model
                     .devices
                     .entry(crate::cec::catalog::BOARD_AUDIO.into())
@@ -241,12 +244,23 @@ impl App {
         }
     }
 
-    pub fn cfg(&self) -> Arc<Config> {
-        self.cfg.read().unwrap().clone()
+    pub fn cfg(&self) -> Arc<Settings> {
+        self.settings.get()
     }
 
-    pub fn set_cfg(&self, cfg: Config) {
-        *self.cfg.write().unwrap() = Arc::new(cfg);
+    /// This port's settings.
+    pub fn port(&self) -> TvPort {
+        self.settings.get().tv_port(&self.key)
+    }
+
+    pub fn settings(&self) -> &Arc<SettingsService> {
+        &self.settings
+    }
+
+    /// Change this port's settings; saved a moment later.
+    pub fn update_port(&self, change: impl FnOnce(&mut TvPort)) {
+        let key = self.key.clone();
+        self.settings.update(|s| change(s.tv.entry(key).or_default()));
     }
 
     /// Ask the board's pairing task to open the window.
@@ -322,7 +336,7 @@ impl App {
     pub fn info(&self) -> crate::mqtt::peerlink::Info {
         let cfg = self.cfg();
         let url = crate::net::local_ip()
-            .map(|ip| format!("http://{}/#cec{}", std::net::SocketAddr::new(ip, cfg.http.port), self.hdmi))
+            .map(|ip| format!("http://{}/#cec{}", std::net::SocketAddr::new(ip, cfg.web.tv_port), self.hdmi))
             .unwrap_or_default();
         crate::mqtt::peerlink::Info {
             app: "bluetooth-to-hdmi-cec".into(),
@@ -347,11 +361,6 @@ impl App {
         }
     }
 
-    /// Write this port's settings. Blocking: callers on the runtime use `spawn_blocking`.
-    pub fn save_config(&self) -> bool {
-        self.cfg().save_port(&self.data_dir)
-    }
-
     /// Ask the saver task to write the catalog and the sessions soon.
     pub fn request_save(&self) {
         self.save_requested.notify_one();
@@ -366,9 +375,9 @@ impl App {
             model.catalog_dirty = false;
             model.to_json()
         };
-        crate::store::write_text(&self.data_dir.join("devices.json"), &devices);
+        crate::infrastructure::files::write_text(&self.data_dir.join("devices.json"), &devices);
         if let Some(sessions) = self.sessions.lock().unwrap().take_json() {
-            crate::store::write_text(&self.data_dir.join("sessions.json"), &sessions);
+            crate::infrastructure::files::write_text(&self.data_dir.join("sessions.json"), &sessions);
         }
     }
 

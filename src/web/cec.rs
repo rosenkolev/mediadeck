@@ -1,7 +1,7 @@
 //! Web UI and JSON API (design section 12).
 
-use crate::cec::config::Config;
 use crate::cec::gateway::App;
+use crate::web::cec_settings::TvPage;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
@@ -14,12 +14,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Home Assistant's ingress proxy on the Supervisor network.
 const INGRESS_PROXY: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 30, 32, 2));
-const MASK: &str = "********";
 
 const INDEX: &str = include_str!("../../web/cec.html");
 
@@ -27,16 +25,24 @@ const INDEX: &str = include_str!("../../web/cec.html");
 struct Board {
     gateways: Vec<Arc<App>>,
     main: Arc<App>,
-    data_dir: PathBuf,
-    /// `/data/config.json` could not be read: its token is unknown, so the API is closed.
-    unreadable: bool,
+}
+
+impl Board {
+    /// The settings file could not be read: the password is unknown, so the API is closed.
+    fn closed(&self) -> bool {
+        self.main.settings().unreadable().is_some()
+    }
+
+    fn port_keys(&self) -> Vec<String> {
+        self.gateways.iter().map(|g| g.key.clone()).collect()
+    }
 }
 
 /// One web server for the board. Each port's API is under `/cec{N}/api/...`; the board's
 /// own calls (ports, settings, pairing, the health check) are under `/api/...`.
-pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>, data_dir: PathBuf, unreadable: bool) {
-    let port = main.cfg().http.port;
-    let board = Arc::new(Board { gateways: gateways.clone(), main, data_dir, unreadable });
+pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>) {
+    let port = main.cfg().web.tv_port;
+    let board = Arc::new(Board { gateways: gateways.clone(), main });
     let mut router = Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
         .route("/api/info", get(|State(b): State<Arc<Board>>| async move { Json(b.main.info()) }))
@@ -96,7 +102,7 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
                 "hdmi": app.hdmi + 1,
                 "device": app.device,
                 "name": app.name(),
-                "enabled": app.cfg().cec.enabled,
+                "enabled": app.port().enabled,
                 "started": app.running(),
                 "up": app.bus.is_up(),
                 "tv": tv,
@@ -119,7 +125,7 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         "mqtt": { "enabled": cfg.mqtt.enabled, "broker": live.mqtt_broker.lock().unwrap().clone() },
         "bluetooth_adapter": cfg.bluetooth.adapter,
         "bluetooth_name": crate::bluetooth::phones::name(main).await,
-        "password": !cfg.http.token.is_empty(),
+        "password": !cfg.web.password.is_empty(),
         "peers": live.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
     }))
 }
@@ -134,13 +140,10 @@ async fn set_enabled(State(board): State<Arc<Board>>, Path(id): Path<String>, Js
     let Some(app) = board.gateways.iter().find(|a| format!("cec{}", a.hdmi) == id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let old = app.cfg();
-    if old.cec.enabled == req.enabled {
+    if app.port().enabled == req.enabled {
         return ok();
     }
-    let mut new = (*old).clone();
-    new.cec.enabled = req.enabled;
-    let reply = save_port(app, new).await;
+    let reply = save_port(app, |p| p.enabled = req.enabled).await;
     if !reply.status().is_success() {
         return reply;
     }
@@ -152,31 +155,25 @@ async fn set_enabled(State(board): State<Arc<Board>>, Path(id): Path<String>, Js
     reply
 }
 
-/// Store a port's new settings and write them; refused when its file was unreadable.
-async fn save_port(app: &Arc<App>, new: Config) -> Response {
-    if new.unreadable {
-        return refused("The settings file could not be read at start; fix it and restart");
-    }
-    // The MQTT switches apply at once; the other CEC settings when the adapter opens.
-    let cec = |c: &crate::cec::config::CecConfig| {
-        let same =
-            crate::cec::config::CecConfig { report_events: true, mqtt_controls: true, enabled: true, ..c.clone() };
-        serde_json::to_value(same).ok()
-    };
-    let reopen = cec(&new.cec) != cec(&app.cfg().cec);
-    let old = app.cfg();
-    app.set_cfg(new);
-    let writer = app.clone();
-    if !tokio::task::spawn_blocking(move || writer.save_config()).await.unwrap_or(false) {
-        app.set_cfg((*old).clone());
-        return refused("Cannot write the settings file");
+/// Change a port's settings and write them; refused when the settings file was unreadable.
+async fn save_port(app: &Arc<App>, change: impl FnOnce(&mut crate::domain::settings::TvPort)) -> Response {
+    let old = app.port();
+    app.update_port(change);
+    if let Err(e) = flush(app).await {
+        return refused(&e);
     }
     app.model.lock().unwrap().catalog_dirty = true; // names, key buttons
     app.emit(Vec::new());
-    if reopen {
+    if app.port().needs_reopen(&old) {
         app.reopen();
     }
     ok()
+}
+
+/// Write the settings now, so the page learns whether they were saved.
+async fn flush(app: &Arc<App>) -> Result<(), String> {
+    let settings = app.settings().clone();
+    tokio::task::spawn_blocking(move || settings.flush()).await.unwrap_or_else(|e| Err(e.to_string()))
 }
 
 fn ok() -> Response {
@@ -193,10 +190,10 @@ async fn guard(State(board): State<Arc<Board>>, req: Request, next: Next) -> Res
     let request =
         Incoming { method: req.method(), path: req.uri().path(), query: req.uri().query(), headers: req.headers() };
     let access = Access {
-        token: &cfg.http.token,
-        allowed_hosts: &cfg.http.allowed_hosts,
+        token: &cfg.web.password,
+        allowed_hosts: &cfg.web.allowed_hosts,
         ingress: std::env::var("SUPERVISOR_TOKEN").is_ok(),
-        closed: board.unreadable,
+        closed: board.closed(),
     };
     match check(&request, peer, &access) {
         Ok(host_ip) => {
@@ -382,72 +379,34 @@ async fn rename(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): 
     StatusCode::NO_CONTENT
 }
 
-/// Settings with the secrets masked.
-fn masked(cfg: &Config) -> Config {
-    let mut cfg = cfg.clone();
-    if !cfg.mqtt.password.is_empty() {
-        cfg.mqtt.password = MASK.into();
-    }
-    cfg
+/// A port's settings; the board settings are shown but only change through `/api/config`.
+async fn get_config(State(app): State<Arc<App>>) -> Json<TvPage> {
+    Json(TvPage::new(&app.cfg(), &app.port()))
 }
 
-/// A port's settings (`name`, `cec`, `ha`, `quirks`); the board settings are shown but only
-/// change through `/api/config`.
-async fn get_config(State(app): State<Arc<App>>) -> Json<Config> {
-    Json(masked(&app.cfg()))
+async fn put_config(State(app): State<Arc<App>>, Json(page): Json<TvPage>) -> Response {
+    save_port(&app, |p| page.apply_to_port(p)).await
 }
 
-async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) -> Response {
-    new.sanitize();
-    let old = app.cfg();
-    if new.name.trim().is_empty() {
-        new.name = old.name.clone();
-    }
-    new.set_board(&old);
-    new.unreadable = old.unreadable;
-    save_port(&app, new).await
+async fn get_board_config(State(board): State<Arc<Board>>) -> Json<TvPage> {
+    Json(TvPage::new(&board.main.cfg(), &board.main.port()))
 }
 
-async fn get_board_config(State(board): State<Arc<Board>>) -> Json<Config> {
-    Json(masked(&board.main.cfg()))
-}
-
-/// The board settings the web UI changes: the name, the Bluetooth name, phone keys and the
-/// device type (stored in every port). MQTT, HTTP and the adapter come from the environment
-/// or the file.
-async fn put_board_config(State(board): State<Arc<Board>>, Json(mut new): Json<Config>) -> Response {
-    if board.unreadable {
+/// The board settings the web UI changes: the name, phone keys and the device type.
+async fn put_board_config(State(board): State<Arc<Board>>, Json(page): Json<TvPage>) -> Response {
+    if board.closed() {
         return refused("The settings file could not be read at start; fix it and restart");
     }
-    new.sanitize();
-    let old = board.main.cfg();
-    if new.name.is_empty() {
-        new.name = old.name.clone();
+    let old: Vec<_> = board.gateways.iter().map(|g| (g.cfg().tv_name(), g.port())).collect();
+    let keys = board.port_keys();
+    board.main.settings().update(|s| page.apply_to_board(s, &keys));
+    if let Err(e) = flush(&board.main).await {
+        return refused(&e);
     }
-    new.http = old.http.clone();
-    new.mqtt = old.mqtt.clone();
-    new.bluetooth.adapter = old.bluetooth.adapter.clone();
-    new.bluetooth.agent = old.bluetooth.agent.clone();
-    new.bluetooth.pairing_window_secs = old.bluetooth.pairing_window_secs;
-    let device_type = new.cec.device_type.clone();
-    // The name on the TV and the device type are claimed when the adapter opens.
-    let reopen = new.osd_name() != old.osd_name() || device_type != old.cec.device_type;
-    let mut file = (*old).clone();
-    file.set_board(&new);
-    let dir = board.data_dir.clone();
-    if !tokio::task::spawn_blocking(move || file.save_board(&dir)).await.unwrap_or(false) {
-        return refused("Cannot write the settings file");
-    }
-    for app in &board.gateways {
-        let mut cfg = (*app.cfg()).clone();
-        cfg.set_board(&new);
-        cfg.cec.device_type = device_type.clone();
-        app.set_cfg(cfg);
-        let writer = app.clone();
-        let _ = tokio::task::spawn_blocking(move || writer.save_config()).await;
+    for (app, (tv_name, port)) in board.gateways.iter().zip(old) {
         app.model.lock().unwrap().catalog_dirty = true; // the name in Home Assistant
         app.notify();
-        if reopen {
+        if app.cfg().tv_name() != tv_name || app.port().device_type != port.device_type {
             app.reopen();
         }
     }
@@ -580,7 +539,7 @@ struct RawReq {
 }
 
 async fn raw(State(app): State<Arc<App>>, Json(req): Json<RawReq>) -> Response {
-    if !app.cfg().cec.allow_raw {
+    if !app.port().allow_raw {
         return (StatusCode::FORBIDDEN, "raw frames are off (cec.allow_raw)").into_response();
     }
     let data: Option<Vec<u8>> = req.data.split_whitespace().map(|b| u8::from_str_radix(b, 16).ok()).collect();

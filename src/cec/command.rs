@@ -3,7 +3,7 @@
 use crate::cec::bus::{self, CecError};
 use crate::cec::catalog::{BOARD_AUDIO, BUS};
 use crate::cec::gateway::App;
-use crate::cec::msg::*;
+use crate::domain::cec::msg::*;
 use crate::mqtt::peerlink::{Action, Choice, Command, FieldResult, Reply, Target, Volume};
 use futures_util::future::{join_all, BoxFuture};
 use futures_util::FutureExt;
@@ -162,9 +162,9 @@ fn invalid(msg: impl Into<String>) -> FieldError {
     ("invalid", msg.into())
 }
 
-fn quirk(app: &App, device: &str) -> crate::cec::quirks::Quirk {
+fn quirk(app: &App, device: &str) -> crate::domain::cec::quirks::Quirk {
     let vendor = app.model.lock().unwrap().devices.get(device).and_then(|d| d.vendor);
-    crate::cec::quirks::for_vendor(vendor, &app.cfg().quirks)
+    crate::domain::cec::quirks::for_vendor(vendor, &app.port().quirks)
 }
 
 /// Logical address of an online device.
@@ -210,7 +210,7 @@ async fn apply_field(
         return Err(("unsupported", format!("{device} has no {field}")));
     }
     let text = value.as_str().unwrap_or_default();
-    let settle = app.cfg().cec.settle_secs;
+    let settle = app.port().settle_secs;
     match field {
         "power" => {
             let la = la_of(app, device)?;

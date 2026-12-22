@@ -14,9 +14,9 @@
 //! - Audio fades in after silence, and fades out when a source is cut off.
 
 use crate::audio::app::{App, OutputStatus};
-use crate::audio::config::OutputCfg;
 use crate::audio::output::{to_s32, volume_db, HdmiLink, HwVolume, Output, MIN_DB};
 use crate::checks::{Level, Problem};
+use crate::domain::settings::Output as OutputCfg;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -282,7 +282,7 @@ struct HdmiWatch {
 impl HdmiWatch {
     fn new(app: &App, cfg: &OutputCfg) -> HdmiWatch {
         let link = HdmiLink::open(&cfg.device);
-        let keep_on = app.cfg().keep_hdmi_on;
+        let keep_on = app.cfg().audio.keep_hdmi_on;
         if link.is_some() && keep_on {
             crate::audio::hdmi::apply(app, &cfg.device);
         }

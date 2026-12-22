@@ -1,8 +1,8 @@
 //! MQTT: the peer protocol (design section 3) and Home Assistant discovery (section 9).
 
 use crate::cec::catalog::BUS;
-use crate::cec::config::MqttConfig;
 use crate::cec::gateway::{App, Level, Peer, Problem};
+use crate::domain::settings::Mqtt as MqttConfig;
 use crate::mqtt::peerlink::{Action, Command, Info, RepeatFilter, Target};
 use rumqttc::{AsyncClient, Event, EventLoop, LastWill, MqttOptions, Packet, QoS};
 use serde_json::{json, Value};
@@ -316,7 +316,7 @@ fn peer_by_base(app: &App, base: &str) -> Option<String> {
 /// Home Assistant entities publish plain values to `<base>/ha/<device>/<field>`.
 fn ha_command(app: &Arc<App>, path: &str, payload: &str) {
     let Some((device, field)) = path.split_once('/') else { return };
-    if !app.cfg().cec.mqtt_controls {
+    if !app.port().mqtt_controls {
         return log::debug!("ignored {path}: device controls over MQTT are off");
     }
     let payload = payload.trim().to_string();
@@ -393,7 +393,7 @@ async fn event_publisher(app: Arc<App>, client: AsyncClient) {
             }
             Err(_) => return,
         };
-        if !app.cfg().cec.report_events {
+        if !app.port().report_events {
             continue;
         }
         let text = serde_json::to_string(&e).unwrap_or_default();
@@ -421,18 +421,19 @@ async fn publish_catalog(app: &App, client: &AsyncClient, force: bool) {
     let catalog = app.model.lock().unwrap().catalog();
     let text = serde_json::to_string(&catalog).unwrap_or_default();
     let cfg = app.cfg();
+    let port = app.port();
     let key = format!(
         "{text}|{}|{}|{:?}|{}|{}",
         app.name(),
         app.info().url,
-        cfg.ha.key_buttons,
+        port.key_buttons,
         cfg.mqtt.discovery_prefix,
-        cfg.cec.mqtt_controls
+        port.mqtt_controls
     );
     if !force && app.published.lock().unwrap().key == key {
         return;
     }
-    let entities = discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &cfg.ha.key_buttons);
+    let entities = discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &port.key_buttons);
     let gone: Vec<String> = {
         let mut last = app.published.lock().unwrap();
         last.key = key;
@@ -454,8 +455,9 @@ async fn publish_catalog(app: &App, client: &AsyncClient, force: bool) {
 pub async fn forget(app: &App, device: &crate::mqtt::peerlink::Device) {
     let Some(client) = app.mqtt.lock().unwrap().clone() else { return };
     let cfg = app.cfg();
+    let port = app.port();
     let catalog = crate::mqtt::peerlink::Devices { devices: vec![device.clone()] };
-    for (topic, _) in discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &cfg.ha.key_buttons) {
+    for (topic, _) in discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &port.key_buttons) {
         let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
 }
@@ -470,7 +472,7 @@ fn discovery(
     key_buttons: &[String],
 ) -> Vec<(String, Value)> {
     let (node, base) = (&app.node, &app.base);
-    let controls = app.cfg().cec.mqtt_controls;
+    let controls = app.port().mqtt_controls;
     let state = format!("{base}/state");
     let gateway_name = app.name();
     let gateway = json!({
@@ -491,7 +493,7 @@ fn discovery(
                 "identifiers": [format!("{node}_{}", d.id)],
                 "name": d.name,
                 "manufacturer": d.vendor.clone().unwrap_or_else(|| "HDMI-CEC".into()),
-                "model": crate::cec::msg::kind_label(&d.kind),
+                "model": crate::domain::cec::msg::kind_label(&d.kind),
                 "via_device": node,
             })
         };
@@ -635,7 +637,7 @@ fn discovery(
             }
         }
         if c.remote.is_some() {
-            let types: Vec<&str> = crate::cec::msg::KEYS.iter().map(|(n, _)| *n).collect();
+            let types: Vec<&str> = crate::domain::cec::msg::KEYS.iter().map(|(n, _)| *n).collect();
             entity(
                 "event",
                 "remote_key",
@@ -671,7 +673,7 @@ fn slug(s: &str) -> String {
 }
 
 /// MQTT broker from the Home Assistant Supervisor, when running as a Home Assistant app.
-fn supervisor_mqtt() -> Option<crate::cec::config::MqttConfig> {
+fn supervisor_mqtt() -> Option<MqttConfig> {
     let token = std::env::var("SUPERVISOR_TOKEN").ok()?;
     let body = ureq::get("http://supervisor/services/mqtt")
         .set("Authorization", &format!("Bearer {token}"))
@@ -683,7 +685,7 @@ fn supervisor_mqtt() -> Option<crate::cec::config::MqttConfig> {
     let v: Value = serde_json::from_str(&body).ok()?;
     let d = v.get("data")?;
     let text = |k: &str| d.get(k).and_then(|s| s.as_str()).unwrap_or_default().to_string();
-    Some(crate::cec::config::MqttConfig {
+    Some(MqttConfig {
         host: text("host"),
         port: d.get("port").and_then(|p| p.as_u64()).unwrap_or(1883) as u16,
         username: text("username"),
@@ -700,9 +702,10 @@ mod tests {
     fn components(controls: bool) -> (Vec<String>, bool) {
         let dir = std::env::temp_dir().join(format!("b2c-mqtt-{}-{controls}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut cfg = crate::cec::config::Config::default();
-        cfg.cec.mqtt_controls = controls;
-        let app = App::new(0, "/dev/cec0".into(), dir.clone(), cfg);
+        let mut settings = crate::domain::settings::Settings::default();
+        settings.tv.entry("p".into()).or_default().mqtt_controls = controls;
+        let settings = crate::application::settings::in_memory(settings);
+        let app = App::new(0, "/dev/cec0".into(), "p".into(), dir.clone(), settings);
         let catalog = {
             let mut m = app.model.lock().unwrap();
             m.bind(Found { la: 0, phys: Some(0), osd_name: Some("TV".into()), vendor: None });

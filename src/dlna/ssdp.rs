@@ -44,7 +44,7 @@ pub async fn run(app: Arc<App>) {
             return;
         }
     };
-    let port = app.cfg().http_port;
+    let port = app.cfg().web.port;
     let server = format!("Linux UPnP/1.0 bluetooth-to-speaker/{}", crate::VERSION);
     let tg = targets(&app.uid);
     let group: SocketAddr = SocketAddrV4::new(GROUP, PORT).into();

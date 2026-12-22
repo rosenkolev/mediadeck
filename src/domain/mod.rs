@@ -1,0 +1,3 @@
+//! Enterprise rules: plain types and decisions. No I/O, no async code, no framework types.
+pub mod cec;
+pub mod settings;

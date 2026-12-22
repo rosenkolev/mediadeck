@@ -71,9 +71,6 @@ impl Agent {
 }
 
 pub async fn run(app: Arc<App>) {
-    if app.cfg().bluetooth.agent == "off" {
-        return;
-    }
     loop {
         if let Err(e) = session(&app).await {
             log::debug!("bluez: {e}");
@@ -137,7 +134,8 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
     let owner = bluez_owner(&conn).await?;
     let mut is_default = false;
     loop {
-        let want_default = speaker_on_this_host(app, &host).is_none() && app.cfg().bluetooth.agent != "passive";
+        // The audio part is the default agent and pairs phones; this one only watches.
+        let want_default = false;
         if want_default != is_default {
             if want_default {
                 manager("RequestDefaultAgent").await?;

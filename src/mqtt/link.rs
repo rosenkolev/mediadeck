@@ -40,6 +40,25 @@ pub struct Link {
     pub audio_input: Option<u8>,
 }
 
+const LINKS_FILE: &str = "links.json";
+
+/// The links saved in the data folder; entries that do not parse are dropped.
+pub fn load_links(data_dir: &std::path::Path) -> Vec<Link> {
+    #[derive(Default, Deserialize)]
+    struct File(#[serde(deserialize_with = "lenient")] Vec<Link>);
+    crate::infrastructure::files::load::<File>(&data_dir.join(LINKS_FILE)).ok().flatten().unwrap_or_default().0
+}
+
+/// Replace the links and save them. Blocking file I/O.
+pub fn save_links(app: &App, links: Vec<Link>) -> bool {
+    *app.links.lock().unwrap() = links.clone();
+    crate::infrastructure::files::save(&app.data_dir.join(LINKS_FILE), &links)
+}
+
+fn links(app: &App) -> Vec<Link> {
+    app.links.lock().unwrap().clone()
+}
+
 /// The session the automatic rules open and close.
 const AUTO_SESSION: &str = "speaker-main";
 /// Silence that ends the automatic session while a phone stays connected.
@@ -221,10 +240,10 @@ pub async fn announce(app: &App, client: &AsyncClient, base: &str) {
         role: Role::Consumer,
         node: node(app),
         base: base.into(),
-        name: app.cfg().name,
+        name: app.cfg().name.clone(),
         version: crate::VERSION.into(),
         peer_api: crate::mqtt::peerlink::PEER_API,
-        url: format!("http://{ip}:{}", app.cfg().http_port),
+        url: format!("http://{ip}:{}", app.cfg().web.port),
     };
     let text = serde_json::to_string(&info).unwrap_or_default();
     let _ = client.publish(crate::mqtt::peerlink::discovery_topic(&info.node), QoS::AtLeastOnce, true, text).await;
@@ -332,7 +351,7 @@ fn on_event(app: &App, gateway: &str, e: &crate::mqtt::peerlink::Event) {
     if e.kind != "key" || e.origin.as_deref() == Some(&node(app)) {
         return;
     }
-    let Some(link) = app.cfg().links.into_iter().find(|l| l.gateway == gateway) else { return };
+    let Some(link) = links(app).into_iter().find(|l| l.gateway == gateway) else { return };
     if link.volume_device() == Some(device.as_str()) {
         let v = app.volume();
         match key.as_str() {
@@ -426,7 +445,7 @@ const AUTO_KEYS: [&str; 5] = ["play", "pause", "stop", "next", "previous"];
 
 /// The gateway's virtual audio system shows the speaker's volume on the TV.
 pub fn report_volume(app: &Arc<App>, volume: u8) {
-    for link in app.cfg().links {
+    for link in links(app) {
         if let Some(device) = link.volume_device().map(String::from) {
             // Only to a device the gateway has (a port without the virtual audio system has none).
             let known = app.gateways.lock().unwrap().get(&link.gateway).and_then(|g| g.devices.clone());
@@ -444,7 +463,7 @@ pub fn report_volume(app: &Arc<App>, volume: u8) {
 }
 
 fn fire(app: &Arc<App>, when: &str, source: Option<Source>) {
-    for link in app.cfg().links {
+    for link in links(app) {
         let auto = if link.auto { auto_rules(app, &link) } else { Vec::new() };
         for rule in link.rules.iter().chain(&auto).filter(|r| r.when == when) {
             let source_ok = match (rule.source.as_str(), source) {

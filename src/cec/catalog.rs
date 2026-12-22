@@ -1,8 +1,8 @@
 //! What the gateway knows about the bus: devices with stable ids, their capabilities and
 //! live state. Turns received CEC messages into events. Pure: no I/O.
 
-use crate::cec::msg::*;
 use crate::cec::sys::Msg;
+use crate::domain::cec::msg::*;
 use crate::mqtt::peerlink::{Cap, Capabilities, Choice, Confidence, Event, KeysCap, Options, VolumeCap};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -122,7 +122,7 @@ const VOTE_WINDOW: Duration = Duration::from_secs(10);
 
 impl Model {
     pub fn load(path: &std::path::Path) -> Model {
-        let saved: Saved = crate::store::load(path).ok().flatten().unwrap_or_default();
+        let saved: Saved = crate::infrastructure::files::load(path).ok().flatten().unwrap_or_default();
         Model {
             devices: saved
                 .devices
@@ -605,9 +605,9 @@ impl Model {
                 id: d.id.clone(),
                 name: d.name().to_string(),
                 kind: d.kind.clone(),
-                vendor: d
-                    .vendor
-                    .map(|v| crate::cec::quirks::vendor_name(v).map(String::from).unwrap_or(format!("{v:06X}"))),
+                vendor: d.vendor.map(|v| {
+                    crate::domain::cec::quirks::vendor_name(v).map(String::from).unwrap_or(format!("{v:06X}"))
+                }),
                 capabilities: caps,
             }
         });
@@ -732,7 +732,12 @@ mod tests {
 
     fn model() -> Model {
         let mut m = Model { own_phys: 0x2000, own_las: vec![4], ..Default::default() };
-        m.bind(Found { la: 0, phys: Some(0), osd_name: Some("TV".into()), vendor: Some(crate::cec::quirks::LG) });
+        m.bind(Found {
+            la: 0,
+            phys: Some(0),
+            osd_name: Some("TV".into()),
+            vendor: Some(crate::domain::cec::quirks::LG),
+        });
         m.bind(Found { la: 5, phys: Some(0x1000), osd_name: Some("AVR".into()), vendor: None });
         m
     }

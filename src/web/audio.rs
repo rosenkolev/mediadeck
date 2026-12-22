@@ -1,7 +1,8 @@
 //! Web UI and JSON API.
 
 use crate::audio::app::{App, BtCmd};
-use crate::audio::config::{safe_alsa_device, safe_alsa_mixer, Config};
+use crate::domain::settings::{safe_alsa_device, safe_alsa_mixer};
+use crate::web::audio_settings::AudioPage;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 const INDEX: &str = include_str!("../../web/audio.html");
 
 pub async fn run(app: Arc<App>) {
-    let port = app.cfg().http_port;
+    let port = app.cfg().web.port;
     let router = Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
         .route("/api/state", get(state))
@@ -32,7 +33,7 @@ pub async fn run(app: Arc<App>) {
         .route("/api/bluetooth-name", post(bluetooth_name))
         .route("/api/links", get(links).put(put_links))
         .layer(axum::middleware::from_fn(web_ui_only))
-        .layer(axum::middleware::from_fn(password_check))
+        .layer(axum::middleware::from_fn_with_state(app.clone(), password_check))
         .with_state(app.clone());
     let router = if app.cfg().dlna.enabled { router.merge(crate::dlna::renderer::router(app.clone())) } else { router };
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
@@ -49,34 +50,19 @@ pub async fn run(app: Arc<App>) {
     }
 }
 
-/// Web UI password: `WEB_PASSWORD`, else the Home Assistant app option `web_password`.
-/// Empty: none.
-pub fn password() -> &'static str {
-    static PASSWORD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PASSWORD.get_or_init(|| {
-        let env = std::env::var("WEB_PASSWORD").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        env.or_else(|| {
-            let dir = std::env::var("DATA_DIR").unwrap_or_else(|_| "/data".into());
-            let text = std::fs::read_to_string(std::path::Path::new(&dir).join("options.json")).ok()?;
-            let options: serde_json::Value = serde_json::from_str(&text).ok()?;
-            options.get("web_password")?.as_str().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
-        })
-        .unwrap_or_default()
-    })
-}
-
 /// Home Assistant's ingress proxy on the Supervisor network: its users are logged in already.
 const INGRESS_PROXY: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::new(172, 30, 32, 2));
 
 /// With a password, every API call needs it (`Authorization: Bearer`), except through Home
 /// Assistant ingress. Ingress is known by the proxy's address, never by a header.
-async fn password_check(req: Request, next: Next) -> Response {
-    let wanted = password();
+async fn password_check(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let settings = app.cfg();
+    let wanted = settings.web.password.as_str();
     if wanted.is_empty() || !req.uri().path().starts_with("/api/") {
         return next.run(req).await;
     }
     let peer = req.extensions().get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
-    let ingress = std::env::var("SUPERVISOR_TOKEN").is_ok() && peer == Some(INGRESS_PROXY);
+    let ingress = crate::infrastructure::environment::home_assistant() && peer == Some(INGRESS_PROXY);
     // The web UI sends it percent-encoded: header values carry only ASCII.
     let given =
         req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
@@ -168,14 +154,12 @@ async fn outputs() -> Response {
     }
 }
 
-async fn get_config(State(app): State<Arc<App>>) -> Json<Config> {
-    let mut cfg = app.cfg();
-    cfg.mqtt.password = if cfg.mqtt.password.is_empty() { String::new() } else { "********".into() };
-    Json(cfg)
+async fn get_config(State(app): State<Arc<App>>) -> Json<AudioPage> {
+    Json(AudioPage::from(&*app.cfg()))
 }
 
-async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) -> Response {
-    if let Some(o) = new
+async fn put_config(State(app): State<Arc<App>>, Json(page): Json<AudioPage>) -> Response {
+    if let Some(o) = page
         .outputs
         .iter()
         .find(|o| !safe_alsa_device(o.device.trim()) || !(o.mixer.trim().is_empty() || safe_alsa_mixer(o.mixer.trim())))
@@ -183,35 +167,15 @@ async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) ->
         let msg = format!("output \"{}\": not a plain ALSA device or mixer name", o.device);
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": msg }))).into_response();
     }
-    new.sanitize();
     let old = app.cfg();
-    // Links have their own endpoint; a settings page loaded earlier must not overwrite them.
-    new.links = old.links.clone();
-    // MQTT comes from the environment or the file, not from the web UI.
-    new.mqtt = old.mqtt.clone();
-    let restart_needed = new.adapter != old.adapter
-        || new.max_bitpool != old.max_bitpool
-        || new.http_port != old.http_port
-        || new.dlna.enabled != old.dlna.enabled;
-    // The name is the adapter's: changed only with /api/bluetooth-name.
-    new.name = old.name.clone();
-    let volume = new.volume;
-    // Output volumes change live (sliders, Home Assistant): a form loaded earlier keeps them.
-    let mut outputs = new.outputs.clone();
-    for o in &mut outputs {
-        if let Some(now) = old.outputs.iter().find(|c| c.device == o.device) {
-            o.volume = now.volume;
-        }
-    }
-    let keep_changed = new.keep_hdmi_on != old.keep_hdmi_on;
-    new.outputs = old.outputs.clone();
-    *app.cfg.write().unwrap() = new;
-    app.set_outputs(outputs);
+    let restart_needed = page.needs_restart(&old);
+    let keep_changed = page.keep_hdmi_on != old.audio.keep_hdmi_on;
+    app.settings.update(|s| page.apply_to(s));
+    app.set_outputs(page.outputs_with_live_volumes(&old));
     if keep_changed {
         crate::audio::hdmi::sync(&app);
     }
-    app.set_volume(volume, false);
-    app.save_config();
+    app.set_volume(page.volume, false);
     app.notify();
     Json(serde_json::json!({ "ok": true, "restart_needed": restart_needed })).into_response()
 }
@@ -227,15 +191,18 @@ async fn links(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
             v
         })
         .collect();
-    Json(serde_json::json!({ "links": app.cfg().links, "gateways": gateways }))
+    let links = app.links.lock().unwrap().clone();
+    Json(serde_json::json!({ "links": links, "gateways": gateways }))
 }
 
 async fn put_links(State(app): State<Arc<App>>, Json(links): Json<Vec<crate::mqtt::link::Link>>) -> StatusCode {
     if links.iter().any(|l| !crate::mqtt::peerlink::valid_node(&l.gateway)) {
         return StatusCode::BAD_REQUEST;
     }
-    app.cfg.write().unwrap().links = links;
-    app.save_config();
+    let writer = app.clone();
+    if !tokio::task::spawn_blocking(move || crate::mqtt::link::save_links(&writer, links)).await.unwrap_or(false) {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
     app.notify();
     // TV volume keys just turned on: the TV shows the speaker's level at once.
     crate::mqtt::link::report_volume(&app, app.volume());
@@ -303,7 +270,6 @@ struct OutputVolumeReq {
 
 async fn output_volume(State(app): State<Arc<App>>, Json(req): Json<OutputVolumeReq>) -> StatusCode {
     if app.set_output_volume(&req.device, req.volume) {
-        app.save_config();
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -312,7 +278,6 @@ async fn output_volume(State(app): State<Arc<App>>, Json(req): Json<OutputVolume
 
 async fn restore_volumes(State(app): State<Arc<App>>) -> StatusCode {
     app.restore_default_volumes();
-    app.save_config();
     StatusCode::NO_CONTENT
 }
 

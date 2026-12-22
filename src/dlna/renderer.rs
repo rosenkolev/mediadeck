@@ -301,7 +301,7 @@ impl Dlna {
             if p.source == Source::Bluetooth {
                 if let Some(dev) = p.device {
                     let _ = self.app.bt_tx.send(BtCmd::Preempted(dev.clone()));
-                    if self.app.cfg().resume_bluetooth {
+                    if self.app.cfg().audio.resume_bluetooth {
                         *self.net.resume.lock().unwrap() = Some(dev);
                     }
                 }

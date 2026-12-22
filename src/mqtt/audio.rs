@@ -8,21 +8,21 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub async fn run(app: Arc<App>) {
-    let mut cfg = app.cfg();
+    let mut mqtt = app.cfg().mqtt.clone();
     // Home Assistant add-on: take the broker from the Supervisor (Mosquitto add-on) unless
     // another broker is set.
-    let default_host = cfg.mqtt.host == crate::audio::config::MqttConfig::default().host;
-    if !cfg.mqtt.enabled || default_host {
+    let default_host = mqtt.host == crate::domain::settings::Mqtt::default().host;
+    if !mqtt.enabled || default_host {
         match tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
             Some(m) => {
                 log::info!("mqtt: using the broker from the Home Assistant Supervisor");
-                cfg.mqtt.enabled = true;
-                cfg.mqtt.host = m.host;
-                cfg.mqtt.port = m.port;
-                cfg.mqtt.username = m.username;
-                cfg.mqtt.password = m.password;
+                mqtt.enabled = true;
+                mqtt.host = m.host;
+                mqtt.port = m.port;
+                mqtt.username = m.username;
+                mqtt.password = m.password;
             }
-            None if !cfg.mqtt.enabled => return,
+            None if !mqtt.enabled => return,
             None => {}
         }
     }
@@ -30,10 +30,10 @@ pub async fn run(app: Arc<App>) {
     let base = format!("bluetooth-to-speaker/{node}");
     let avail = format!("{base}/availability");
 
-    let mut opts = MqttOptions::new(node.clone(), cfg.mqtt.host.clone(), cfg.mqtt.port);
+    let mut opts = MqttOptions::new(node.clone(), mqtt.host.clone(), mqtt.port);
     opts.set_keep_alive(Duration::from_secs(30));
-    if !cfg.mqtt.username.is_empty() {
-        opts.set_credentials(cfg.mqtt.username.clone(), cfg.mqtt.password.clone());
+    if !mqtt.username.is_empty() {
+        opts.set_credentials(mqtt.username.clone(), mqtt.password.clone());
     }
     opts.set_last_will(LastWill::new(avail.clone(), "offline", QoS::AtLeastOnce, true));
     let (client, mut events) = AsyncClient::new(opts, 64);
@@ -44,7 +44,7 @@ pub async fn run(app: Arc<App>) {
         let app = app.clone();
         let client = client.clone();
         let topic = format!("{base}/state");
-        let (prefix, node, base) = (cfg.mqtt.discovery_prefix.clone(), node.clone(), base.clone());
+        let (prefix, node, base) = (mqtt.discovery_prefix.clone(), node.clone(), base.clone());
         tokio::spawn(async move {
             let mut rx = app.changed.subscribe();
             let mut last = String::new();
@@ -71,14 +71,14 @@ pub async fn run(app: Arc<App>) {
     loop {
         match events.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                log::info!("mqtt connected to {}:{}", cfg.mqtt.host, cfg.mqtt.port);
+                log::info!("mqtt connected to {}:{}", mqtt.host, mqtt.port);
                 app.clear_problem("mqtt");
-                *app.mqtt_broker.lock().unwrap() = Some(format!("{}:{}", cfg.mqtt.host, cfg.mqtt.port));
+                *app.mqtt_broker.lock().unwrap() = Some(format!("{}:{}", mqtt.host, mqtt.port));
                 // In its own task: publishing waits for room in the client queue, which only
                 // this loop empties. Awaiting it here could block the loop on itself.
                 let (app, client) = (app.clone(), client.clone());
                 let (prefix, node, base, avail) =
-                    (cfg.mqtt.discovery_prefix.clone(), node.clone(), base.clone(), avail.clone());
+                    (mqtt.discovery_prefix.clone(), node.clone(), base.clone(), avail.clone());
                 tokio::spawn(async move {
                     publish_discovery(&app, &client, &prefix, &node, &base).await;
                     let _ = client.subscribe(format!("{base}/cmd/#"), QoS::AtLeastOnce).await;
@@ -95,18 +95,17 @@ pub async fn run(app: Arc<App>) {
                 let cmd = p.topic.strip_prefix(&format!("{base}/cmd/")).unwrap_or("");
                 if let Some(id) = cmd.strip_prefix("output_volume/") {
                     let device =
-                        app.cfg().outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
+                        app.cfg().audio.outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
                     if let (Some(device), Ok(v)) = (device, payload.parse::<f32>()) {
                         if v.is_finite() {
                             app.set_output_volume(&device, v.clamp(0.0, 100.0).round() as u8);
-                            app.save_config();
                         }
                     }
                     continue;
                 }
                 if let Some(id) = cmd.strip_prefix("output/") {
                     let device =
-                        app.cfg().outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
+                        app.cfg().audio.outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
                     if let Some(device) = device {
                         app.enable_output(&device, payload.eq_ignore_ascii_case("ON"));
                     }
@@ -163,7 +162,7 @@ pub async fn run(app: Arc<App>) {
                         format!(
                             "{}:{}: {e}. Home Assistant controls and HDMI-CEC links need an MQTT broker \
                              (for example Mosquitto); DLNA playback works without one.",
-                            cfg.mqtt.host, cfg.mqtt.port
+                            mqtt.host, mqtt.port
                         ),
                     )
                     .fix(&[fix])
@@ -223,10 +222,15 @@ fn state_json(app: &App) -> String {
         }
         _ => String::new(),
     };
-    let outputs: serde_json::Map<String, serde_json::Value> =
-        app.cfg().outputs.iter().map(|o| (output_id(&o.device), json!(if o.enabled { "ON" } else { "OFF" }))).collect();
+    let outputs: serde_json::Map<String, serde_json::Value> = app
+        .cfg()
+        .audio
+        .outputs
+        .iter()
+        .map(|o| (output_id(&o.device), json!(if o.enabled { "ON" } else { "OFF" })))
+        .collect();
     let output_volumes: serde_json::Map<String, serde_json::Value> =
-        app.cfg().outputs.iter().map(|o| (output_id(&o.device), json!(o.volume))).collect();
+        app.cfg().audio.outputs.iter().map(|o| (output_id(&o.device), json!(o.volume))).collect();
     // Problems that need the user (info-level hints stay in the web UI).
     let problems: Vec<String> =
         app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
@@ -247,7 +251,7 @@ fn state_json(app: &App) -> String {
 
 /// What the discovery messages depend on; a change publishes them again.
 fn discovery_shape(app: &App) -> (u64, String) {
-    (app.outputs_gen.load(std::sync::atomic::Ordering::Relaxed), app.cfg().name)
+    (app.outputs_gen.load(std::sync::atomic::Ordering::Relaxed), app.cfg().name.clone())
 }
 
 /// Entities of earlier versions: settings and phone controls live in the web UI only now.
@@ -280,14 +284,14 @@ fn output_id(device: &str) -> String {
 }
 
 async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: &str, base: &str) {
-    let name = app.cfg().name;
+    let name = app.cfg().name.clone();
     let device = json!({
         "identifiers": [node],
         "name": name,
         "manufacturer": "bluetooth-to-speaker",
         "model": "Bluetooth speaker",
         "sw_version": crate::VERSION,
-        "configuration_url": format!("http://{}:{}/", crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default(), app.cfg().http_port),
+        "configuration_url": format!("http://{}:{}/", crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default(), app.cfg().web.port),
     });
     let common = |id: &str, ent_name: &str| {
         json!({
@@ -365,7 +369,7 @@ async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: 
     // One switch per output: play here on/off.
     let mut switches = Vec::new();
     let mut numbers = Vec::new();
-    for o in app.cfg().outputs {
+    for o in app.cfg().audio.outputs.clone() {
         let id = output_id(&o.device);
         let mut e = common(&format!("output_{id}"), &format!("Output {}", o.name));
         e["command_topic"] = json!(format!("{base}/cmd/output/{id}"));

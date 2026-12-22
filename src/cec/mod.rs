@@ -2,9 +2,6 @@
 pub mod bus;
 pub mod catalog;
 pub mod command;
-pub mod config;
 pub mod gateway;
-pub mod msg;
-pub mod quirks;
 pub mod session;
 pub mod sys;

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 const RECHECK: Duration = Duration::from_secs(60);
 
 pub async fn run(app: Arc<App>) {
-    while !app.cfg().hid.enabled {
+    while !app.cfg().keys.enabled {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     if std::fs::read_dir("/dev/input").is_err() {
@@ -30,7 +30,7 @@ pub async fn run(app: Arc<App>) {
     // again only now and then, so BlueZ is not asked every few seconds.
     let mut rejected: HashMap<PathBuf, Instant> = HashMap::new();
     loop {
-        if !app.cfg().hid.enabled {
+        if !app.cfg().keys.enabled {
             tokio::time::sleep(Duration::from_secs(3)).await;
             continue;
         }
@@ -99,7 +99,7 @@ fn takes_keys(keys: &AttributeSetRef<KeyCode>) -> bool {
 /// for a phone that streams to a speaker: those keys belong to the host.
 fn wanted(app: &App, device: &evdev::Device, phones: &HashSet<String>) -> bool {
     let uniq = device.unique_name().unwrap_or_default().to_lowercase();
-    if app.cfg().hid.devices.iter().any(|d| d.to_lowercase() == uniq) {
+    if app.cfg().keys.devices.iter().any(|d| d.to_lowercase() == uniq) {
         return true;
     }
     let avrcp = device.name().is_some_and(|n| n.ends_with("(AVRCP)"));
@@ -108,7 +108,7 @@ fn wanted(app: &App, device: &evdev::Device, phones: &HashSet<String>) -> bool {
 
 async fn read(app: &Arc<App>, mut stream: evdev::EventStream) {
     while let Ok(ev) = stream.next_event().await {
-        if !app.cfg().hid.enabled {
+        if !app.cfg().keys.enabled {
             return; // phone keys turned off: let the device go
         }
         // Presses only: the TV repeats a held key itself.
@@ -139,10 +139,10 @@ async fn read(app: &Arc<App>, mut stream: evdev::EventStream) {
 fn target_for(app: &App, code: KeyCode) -> Option<Target> {
     let cfg = app.cfg();
     let evdev_name = format!("{code:?}");
-    let key = cfg.hid.keymap.get(&evdev_name).map(String::as_str).or_else(|| default_key(code))?;
+    let key = cfg.keys.keymap.get(&evdev_name).map(String::as_str).or_else(|| default_key(code))?;
     let model = app.model.lock().unwrap();
     let volume_device = if model.devices.contains_key("audio") { "audio" } else { "tv" };
-    let target_device = match cfg.hid.target.as_str() {
+    let target_device = match cfg.keys.target.as_str() {
         "source" => model
             .source
             .and_then(|p| model.devices.values().find(|d| d.phys == Some(p) && d.live.la.is_some()))
@@ -218,7 +218,7 @@ mod tests {
     #[test]
     fn default_keys_are_cec_keys() {
         for code in [KeyCode::KEY_UP, KeyCode::KEY_ENTER, KeyCode::KEY_BACK, KeyCode::KEY_RED, KeyCode::KEY_9] {
-            assert!(crate::cec::msg::key_code(default_key(code).unwrap()).is_some());
+            assert!(crate::domain::cec::msg::key_code(default_key(code).unwrap()).is_some());
         }
         assert_eq!(default_key(KeyCode::KEY_A), None);
     }

@@ -154,7 +154,7 @@ pub fn run_bt_stream(app: Arc<App>, fd: OwnedFd, read_mtu: usize, lease: Lease) 
             app.update_status(|s| {
                 s.stream = Some(Stream { codec: "SBC".into(), sample_rate: rate, channels: ch, bitpool })
             });
-            out = Some(OutputGroup::open(&app, &cfg.outputs, rate, ch, cfg.latency_ms, &lease.stop));
+            out = Some(OutputGroup::open(&app, &cfg.audio.outputs, rate, ch, cfg.audio.latency_ms, &lease.stop));
             out_gen = gen;
         }
         if let Some(o) = &out {
@@ -375,7 +375,7 @@ fn play_url(app: &Arc<App>, uri: &str, net: &NetState, lease: &Lease) -> Result<
             app.update_status(|s| {
                 s.stream = Some(Stream { codec: codec_name.clone(), sample_rate: spec.rate, channels: ch, bitpool: 0 })
             });
-            out = Some(OutputGroup::open(app, &cfg.outputs, spec.rate, ch, cfg.latency_ms, &lease.stop));
+            out = Some(OutputGroup::open(app, &cfg.audio.outputs, spec.rate, ch, cfg.audio.latency_ms, &lease.stop));
             out_gen = gen;
         }
         let o = out.as_ref().unwrap();

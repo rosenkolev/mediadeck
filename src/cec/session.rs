@@ -62,7 +62,7 @@ impl Sessions {
     }
 
     pub fn load(path: &Path) -> Sessions {
-        Sessions { list: crate::store::load(path).ok().flatten().unwrap_or_default(), dirty: false }
+        Sessions { list: crate::infrastructure::files::load(path).ok().flatten().unwrap_or_default(), dirty: false }
     }
 
     /// Mark for saving; callers then call `App::request_save`.
@@ -426,7 +426,7 @@ fn takeover(app: &App, e: &crate::mqtt::peerlink::Event) -> Vec<crate::mqtt::pee
         _ => value.clone(),
     };
     let origin = e.origin.clone().unwrap_or_default();
-    let settle = Duration::from_secs(app.cfg().cec.settle_secs);
+    let settle = Duration::from_secs(app.port().settle_secs);
     let standby = e.kind == "power" && value == json!("standby");
     let mut out = Vec::new();
     let mut sessions = app.sessions.lock().unwrap();
@@ -459,7 +459,7 @@ fn takeover(app: &App, e: &crate::mqtt::peerlink::Event) -> Vec<crate::mqtt::pee
 }
 
 async fn orphans(app: &Arc<App>) {
-    let timeout = Duration::from_secs(app.cfg().cec.orphan_timeout_secs);
+    let timeout = Duration::from_secs(app.port().orphan_timeout_secs);
     let due: Vec<(String, String)> = {
         let peers = app.peers.lock().unwrap();
         let mut sessions = app.sessions.lock().unwrap();
@@ -496,7 +496,8 @@ mod tests {
             crate::cec::gateway::now_millis()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let app = App::new(0, "/dev/cec0".into(), dir, crate::cec::config::Config::default());
+        let settings = crate::application::settings::in_memory(Default::default());
+        let app = App::new(0, "/dev/cec0".into(), "p".into(), dir, settings);
         app.sessions.lock().unwrap().list.push(Session {
             owner: "speaker".into(),
             name: "main".into(),

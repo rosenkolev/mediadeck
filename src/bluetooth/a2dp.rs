@@ -245,7 +245,7 @@ struct Session<'a> {
 async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first: bool) -> zbus::Result<()> {
     let cfg = app.cfg();
     let conn = Connection::system().await?;
-    let adapter = format!("/org/bluez/{}", cfg.adapter);
+    let adapter = format!("/org/bluez/{}", cfg.bluetooth.adapter);
 
     let rule = MatchRule::builder().msg_type(MsgType::Signal).sender(BLUEZ).build()?;
     let mut bluez_signals = MessageStream::for_match_rule(rule, &conn, NonZeroUsize::new(256)).await?;
@@ -282,7 +282,7 @@ async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first:
             Problem::new(
                 "adapter",
                 Level::Error,
-                format!("Bluetooth adapter {} not found", cfg.adapter),
+                format!("Bluetooth adapter {} not found", cfg.bluetooth.adapter),
                 format!("The host has {}.", others.join(", ")),
             )
             .fix_owned(vec![format!("# set BT_ADAPTER={} (or \"adapter\" in config.json)", others[0])])
@@ -329,11 +329,11 @@ async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first:
 
     // A2DP sink endpoint.
     let (ep_tx, mut ep_rx) = mpsc::unbounded_channel();
-    conn.object_server().at(ENDPOINT_PATH, Endpoint { tx: ep_tx, max_bitpool: cfg.max_bitpool }).await?;
+    conn.object_server().at(ENDPOINT_PATH, Endpoint { tx: ep_tx, max_bitpool: cfg.bluetooth.max_bitpool }).await?;
     let mut props: HashMap<&str, Variant> = HashMap::new();
     props.insert("UUID", Variant::from(A2DP_SINK_UUID));
     props.insert("Codec", Variant::U8(0)); // SBC
-    props.insert("Capabilities", Variant::from(sbc_capabilities(cfg.max_bitpool)));
+    props.insert("Capabilities", Variant::from(sbc_capabilities(cfg.bluetooth.max_bitpool)));
     call(&conn, &adapter, "org.bluez.Media1", "RegisterEndpoint", &(ObjectPath::try_from(ENDPOINT_PATH)?, props))
         .await?;
 
@@ -345,7 +345,7 @@ async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first:
     // "passive": another program on this host is the default pairing agent and pairs
     // phones. bluetooth-to-hdmi-cec steps back by itself, so the speaker normally stays
     // "default".
-    if cfg.pairing_agent != "passive" {
+    if cfg.bluetooth.agent != "passive" {
         if let Err(e) =
             call(&conn, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", &(agent_path,)).await
         {
@@ -378,7 +378,7 @@ async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first:
     sess.connected =
         app.status.lock().unwrap().devices.iter().filter(|d| d.connected).map(|d| d.address.clone()).collect();
 
-    if first && cfg.reconnect_on_start {
+    if first && cfg.bluetooth.reconnect_on_start {
         if let Ok(addr) = std::fs::read_to_string(app.data_dir.join("last_device")) {
             let path = sess.device_path(addr.trim());
             let conn = conn.clone();
@@ -425,8 +425,7 @@ fn set_name(app: &App, alias: String) {
     if alias.is_empty() || app.cfg().name == alias {
         return;
     }
-    app.cfg.write().unwrap().name = alias;
-    app.save_config();
+    app.settings.update(|s| s.name = alias);
     app.notify();
 }
 
@@ -693,7 +692,7 @@ impl Session<'_> {
             }
             let _ = call(&self.conn, &p, IF_TRANSPORT, "Release", &()).await;
         }
-        if !self.app.cfg().multipoint {
+        if !self.app.cfg().bluetooth.multipoint {
             self.device_call(addr, IF_DEVICE, "Disconnect");
         }
     }
@@ -703,7 +702,7 @@ impl Session<'_> {
         self.connected.retain(|a| a != &addr);
         self.connected.push(addr.clone());
         let active = self.app.status.lock().unwrap().active_device.clone();
-        let multipoint = self.app.cfg().multipoint;
+        let multipoint = self.app.cfg().bluetooth.multipoint;
         // Single-device mode: the new device replaces the others.
         // Multipoint: keep at most two; drop the oldest idle one.
         let keep = if multipoint { MAX_CONNECTED } else { 1 };
@@ -839,7 +838,7 @@ impl Session<'_> {
     }
 
     async fn open_pairing(&mut self) {
-        let secs = self.app.cfg().pairing_window_secs;
+        let secs = self.app.cfg().bluetooth.pairing_window_secs;
         self.quick_drops.clear();
         // Some controllers (Realtek) stop taking new connections after a while, while they
         // still look fine. Switching the adapter off and on brings them back. Only when no

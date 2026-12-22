@@ -13,8 +13,8 @@
 //! with no capabilities, and checks every request.
 
 use crate::audio::app::App;
-use crate::audio::config::OutputCfg;
 use crate::checks::{Level, Problem};
+use crate::domain::settings::Output as OutputCfg;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -136,7 +136,7 @@ fn write_sys(path: &Path, value: &str) -> Result<(), String> {
     std::fs::write(path, value).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// "card0-HDMI-A-2" → "HDMI-A-2". Only HDMI and DisplayPort connectors.
+/// "card0-HDMI-A-2" â†’ "HDMI-A-2". Only HDMI and DisplayPort connectors.
 fn port_name(conn: &str) -> Option<&str> {
     let rest = conn.strip_prefix("card")?;
     let (n, port) = rest.split_once('-')?;
@@ -145,7 +145,7 @@ fn port_name(conn: &str) -> Option<&str> {
     (conn.len() <= 32 && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && plain(port) && video).then_some(port)
 }
 
-/// A complete EDID: header, 1–4 blocks of 128 bytes, every block's checksum right.
+/// A complete EDID: header, 1â€“4 blocks of 128 bytes, every block's checksum right.
 fn check_edid(edid: &[u8]) -> Result<(), String> {
     const HEADER: [u8; 8] = [0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0];
     if edid.is_empty() || edid.len() % 128 != 0 || edid.len() > 512 || edid[..8] != HEADER {
@@ -227,6 +227,7 @@ fn connector_for_eld(eld: &[u8]) -> Option<(String, Vec<u8>)> {
 pub fn output_addresses(app: &App) -> Vec<String> {
     let learned = load_learned(app);
     app.cfg()
+        .audio
         .outputs
         .iter()
         .filter(|o| o.enabled)
@@ -289,7 +290,7 @@ pub fn learn(app: &App, device: &str, eld: &[u8]) -> bool {
         }
     }
     // A new EDID while the port is kept on: use it.
-    if app.cfg().keep_hdmi_on {
+    if app.cfg().audio.keep_hdmi_on {
         apply(app, device);
     }
     true
@@ -299,7 +300,7 @@ pub fn learn(app: &App, device: &str, eld: &[u8]) -> bool {
 /// on and the output is enabled.
 pub fn apply(app: &App, device: &str) {
     let cfg = app.cfg();
-    let keep = cfg.keep_hdmi_on && cfg.outputs.iter().any(|o| o.device == device && o.enabled);
+    let keep = cfg.audio.keep_hdmi_on && cfg.audio.outputs.iter().any(|o| o.device == device && o.enabled);
     let id = format!("hdmi_keep:{device}");
     let mut kept = KEPT.lock().unwrap();
     let kept = kept.get_or_insert_with(HashMap::new);
@@ -358,14 +359,14 @@ fn forced(connector: &str) -> bool {
 /// Apply the setting to every HDMI output (at start and after the settings change).
 pub fn sync(app: &App) {
     let known = load_learned(app);
-    let outputs: Vec<OutputCfg> = app.cfg().outputs;
+    let outputs: Vec<OutputCfg> = app.cfg().audio.outputs.clone();
     for o in outputs {
         if known.contains_key(&o.device) || (o.enabled && crate::audio::output::HdmiLink::open(&o.device).is_some()) {
             apply(app, &o.device);
         }
     }
     // Outputs no longer in the list: their ports go back to normal.
-    for device in known.keys().filter(|d| !app.cfg().outputs.iter().any(|o| &o.device == *d)) {
+    for device in known.keys().filter(|d| !app.cfg().audio.outputs.iter().any(|o| &o.device == *d)) {
         apply(app, device);
     }
 }
