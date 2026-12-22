@@ -1,0 +1,34 @@
+[package]
+name = "mediadeck"
+version = "0.1.0"
+edition = "2021"
+description = "Sound, screen and TV for a Linux board: Bluetooth and DLNA speaker, video on HDMI, and HDMI-CEC control, for Home Assistant"
+license = "MIT"
+authors = ["Rosen Kolev"]
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "signal", "io-util", "fs"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+alsa = "0.12"
+evdev = { version = "0.13", features = ["tokio"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+# No TLS: rumqttc 0.25's TLS stack pulls a rustls-webpki with open advisories.
+rumqttc = { version = "0.25", default-features = false }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "isomp4", "flac", "wav", "pcm", "ogg", "vorbis"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+socket2 = { version = "0.6", features = ["all"] }
+log = "0.4"
+env_logger = { version = "0.11", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

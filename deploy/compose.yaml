@@ -1,0 +1,29 @@
+# MediaDeck. Web UI on http://<host>:8780 (and the HDMI-CEC page on :8781 for now).
+services:
+  mediadeck:
+    image: ghcr.io/rosenkolev/mediadeck:edge
+    container_name: mediadeck
+    restart: unless-stopped
+    # Host network: Home Assistant and Music Assistant find the DLNA player (SSDP).
+    network_mode: host
+    devices:
+      - /dev/snd:/dev/snd
+    # The host's /dev, read-only: every HDMI-CEC adapter (/dev/cecN) is found at start.
+    device_cgroup_rules:
+      - "c *:* rw"
+    volumes:
+      - ./data:/data # settings, paired phones, device ids
+      - /run/dbus:/run/dbus:ro # the host's Bluetooth service (BlueZ)
+      - /dev:/host/dev:ro
+      - /dev/input:/dev/input:ro # phone keys
+      - /sys:/host/sys # optional: "Force keep HDMI ON"
+      - /lib/firmware/edid:/host/firmware/edid # optional: "Force keep HDMI ON"
+    # Starts as root only to give /data and the devices to user 1000, then runs as that user
+    # with real-time audio priority only.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, SYS_NICE]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      WEB_PASSWORD: "" # set one to protect the web UI

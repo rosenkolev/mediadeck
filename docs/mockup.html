@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<!-- PROTOTYPE, throwaway. The page of the merged app: the cards of both current apps, joined.
+     An audio group plays the same on its devices; each group or single device has a tab in "Now playing".
+     Everything is simulated in memory; no backend. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Media Hub mockup</title>
+<meta name="claude:search" content="Interactive mockup of a single page for a home speaker and TV board. Audio groups play the same sound on several devices, each group or single device has its own tab, and HDMI outputs add video and TV control.">
+<style>
+  :root { --bg: #f6f7f9; --card: #fff; --text: #1c2024; --muted: #60646c; --line: #e0e1e6; --accent: #0d74ce; --ok: #2b9a66; --warn: #ab6400; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111113; --card: #18191b; --text: #edeef0; --muted: #a0a3a9; --line: #2e3135; --accent: #70b8ff; --ok: #3dd68c; --warn: #ffca16; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 8px 0 0; }
+  h2 { font-size: 17px; margin: 0; }
+  h3 { font-size: 15px; margin: 16px 0 4px; }
+  p { margin: 0 0 10px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin: 12px 0; }
+  .warn { border-color: var(--warn); }
+  .muted, small { color: var(--muted); }
+  small { display: block; font-size: 13px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+  .head { justify-content: space-between; margin-bottom: 8px; }
+  .item { border-top: 1px solid var(--line); padding: 10px 0; justify-content: space-between; }
+  .item { align-items: flex-end; }
+  .item > div:first-child { flex: 1 1 200px; }
+  .item .row button, .item .row select { padding: 2px 8px; font-size: 13px; }
+  .item .row button.big { padding: 5px 10px; font-size: 15px; }
+  .on { color: var(--ok); }
+  .badge { font-size: 12px; padding: 0 8px; border: 1px solid currentColor; border-radius: 99px; }
+  button, select, input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
+  button { cursor: pointer; }
+  button[aria-selected=true] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .form { display: grid; grid-template-columns: minmax(140px, 200px) 1fr; gap: 4px 12px; align-items: start; }
+  .form > label { padding-top: 6px; }
+  .form input, .form select { width: 100%; }
+  .switch { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; cursor: pointer; }
+  .switch input { appearance: none; flex: none; width: 36px; height: 20px; padding: 0; margin-top: 2px; border-radius: 10px; background: var(--line); position: relative; cursor: pointer; }
+  .switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; }
+  .switch input:checked { background: var(--accent); border-color: var(--accent); }
+  .switch input:checked::after { left: 18px; }
+  details > summary { cursor: pointer; font-weight: 600; font-size: 17px; }
+  dl { display: grid; grid-template-columns: minmax(140px, 200px) 1fr; gap: 4px 12px; margin: 10px 0 0; }
+  dt { color: var(--muted); } dd { margin: 0; }
+  pre { white-space: pre-wrap; margin: 6px 0 0; font-size: 13px; }
+  #log { max-height: 220px; overflow: auto; font: 12px/1.4 ui-monospace, monospace; }
+  @media (max-width: 520px) { .form, dl { grid-template-columns: 1fr; } }
+  [hidden] { display: none !important; }
+  /* added to the current HDMI-CEC page's styles */
+  :root { color-scheme: light dark; }
+  :root[data-theme=light] { color-scheme: light; --bg: #f6f7f9; --card: #fff; --text: #1c2024; --muted: #60646c; --line: #e0e1e6; --accent: #0d74ce; --ok: #2b9a66; --warn: #ab6400; }
+  :root[data-theme=dark] { color-scheme: dark; --bg: #111113; --card: #18191b; --text: #edeef0; --muted: #a0a3a9; --line: #2e3135; --accent: #70b8ff; --ok: #3dd68c; --warn: #ffca16; }
+  .grow { flex: 1 1 0; min-width: 0; }
+  button:disabled { opacity: .45; cursor: default; }
+  input[type=range] { padding: 0; accent-color: var(--accent); min-width: 110px; }
+  .now { display: flex; flex-wrap: wrap; gap: 14px; }
+  .tv { flex: 0 1 230px; min-width: 200px; aspect-ratio: 16/9; border-radius: 8px; overflow: hidden; background: #000; color: #fff; display: flex; align-items: flex-end; }
+  .tv span { padding: 5px 10px; width: 100%; background: rgba(0,0,0,.65); font-size: 13px; }
+  .tv.video { background: linear-gradient(120deg, #25304a, #6a4a7c 60%, #c0785a); }
+  .track { font-size: 17px; font-weight: 600; }
+  .player { border-top: 1px solid var(--line); padding: 10px 0; }
+  .player > .vol { display: grid; grid-template-columns: minmax(130px, 200px) 1fr 28px; gap: 10px; align-items: center; }
+  .vol + .vol { margin-top: 8px; }
+  .levels .vol { display: grid; grid-template-columns: minmax(110px, 180px) 1fr 28px; gap: 10px; align-items: center; }
+  .expand { display: flex; gap: 8px; align-items: center; text-align: left; background: none; border: 0; padding: 0; font-weight: 700; }
+  .expand::before { content: "›"; font-size: 20px; line-height: 1; font-weight: 400; color: var(--muted); }
+  .expand[aria-expanded=true]::before { transform: rotate(90deg); }
+  .plain { padding-left: 17px; font-weight: 700; }
+  .cec { margin: 8px 0 0 3px; padding-left: 14px; border-left: 2px solid var(--line); }
+  .cec .row { padding: 3px 0; } .cec button, .cec select { padding: 2px 8px; font-size: 13px; }
+  dialog { width: min(420px, calc(100vw - 32px)); background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  dialog input[type=text] { width: 100%; }
+  dialog fieldset { border: 1px solid var(--line); border-radius: 6px; padding: 0; margin: 4px 0 0; }
+  .choice { display: flex; gap: 10px; align-items: center; padding: 8px 10px; cursor: pointer; } .choice + .choice { border-top: 1px solid var(--line); }
+  .choice input { width: 16px; height: 16px; accent-color: var(--accent); }
+  .badge { color: var(--muted); } .badge.on { color: var(--ok); }
+  details.out { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin: 8px 0; }
+  details.out > summary { font-size: 15px; font-weight: 400; list-style: none; }
+  details.out > summary::before { content: "›"; font-size: 20px; line-height: 1; color: var(--muted); }
+  details.out[open] > summary::before { transform: rotate(90deg); }
+  details.out .switch.bare { padding: 0; } details.out .switch.bare input { margin: 0; }
+  .sub { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }
+  .sub h3 { margin-top: 0; }
+  .form { margin-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title"></h1>
+  <p class="muted">Media Hub · mockup with sample data</p>
+  <div id="app"></div>
+  <dialog id="dlg" aria-labelledby="dlgTitle"></dialog>
+</main>
+<script>
+{
+const OUTS = { hdmi1: "rockchip-hdmi0", hdmi2: "rockchip-hdmi1", jack: "rockchip-es8316", usb: "USB Audio" };
+const HDMI = { hdmi1: 1, hdmi2: 2 };
+const out = (k, name, on, vol, delay, mixer) => ({ [k + ".on"]: on, [k + ".name"]: name, [k + ".vol"]: vol, [k + ".def"]: vol, [k + ".delay"]: delay, [k + ".mixer"]: mixer });
+const hdmi = (k, use, cec) => ({ [k + ".use"]: use, [k + ".mode"]: "Automatic", [k + ".fit"]: "Whole photo, blurred edges", [k + ".trim"]: 0, [k + ".cec"]: cec, [k + ".auto"]: true, [k + ".events"]: true, [k + ".controls"]: true, [k + ".system"]: false });
+// v: what the board uses now. d: the Outputs and Settings forms, until Save.
+let v = { ...out("hdmi1", "Living room TV", true, 45, 0, "Software"), ...hdmi("hdmi1", "Video & Audio", true), ...out("hdmi2", "HDMI 2", false, 100, 0, "Software"), ...hdmi("hdmi2", "Audio", false),
+  ...out("jack", "Audio jack", true, 70, 80, "Hardware: DAC"), "jack.rx": "Do not switch", ...out("usb", "USB sound card", true, 80, 0, "Hardware (auto)"),
+  input: "This board", from: "This board", keys: "Living room TV (HDMI 1)", keepHdmi: false, resetVol: true, gateway: "Living room", bt: "Living room", tvType: "Player",
+  quality: "Wi-Fi friendly (bitpool 35)", latency: 200, maxVol: 100, pairSecs: 120, multipoint: true, reconnect: true, resume: true, dlna: true,
+  stay: "Until something else plays", decode: "Automatic", groups: [{ id: "g1", name: "Speakers", outs: ["jack", "usb"] }] };
+let d = { ...v };
+let s = { tab: "hdmi1", phoneOn: "g1", main: { hdmi1: 45, g1: 60 }, phone: "playing", video: "playing", last: "video", held: false, tv: true, rxOn: true, rx: 32, mute: false, pairing: false, open: {}, saved: "" };
+const $ = (id) => document.getElementById(id);
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+// --- building blocks. Form fields (f-) read the draft; live controls (l-) read the current values.
+const val = (live, k) => (live ? v : d)[k];
+const check = (k, label, live) => `<input type="checkbox" role="switch" id="${live ? "l" : "f"}-${k}" aria-label="${esc(label)}" ${val(live, k) ? "checked" : ""}>`;
+const toggle = (k, label, hint) => `<label class="switch">${check(k, label)}<span>${label}${hint ? `<small>${hint}</small>` : ""}</span></label>`;
+const select = (k, options, live, label) => `<select id="${live ? "l" : "f"}-${k}" ${label ? `aria-label="${label}"` : ""}>${options.map((o) => `<option ${val(live, k) === o ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+const line = (k, label, body, hint) => `<label for="f-${k}">${label}</label><div>${body}${hint ? `<small>${hint}</small>` : ""}</div>`;
+const pick = (k, label, options, hint) => line(k, label, select(k, options), hint);
+const field = (k, label, type, hint, more = "") => line(k, label, `<input type="${type}" id="f-${k}" value="${esc(d[k])}" ${more}>`, hint);
+const num = (k, label, min, max, hint) => field(k, label, "number", hint, `min="${min}" max="${max}" step="${max > 100 && max !== 600 ? 10 : 1}"`);
+const form = (...rows) => `<div class="form">${rows.join("")}</div>`;
+const sub = (title, body) => `<div class="sub"><h3>${title}</h3>${body}</div>`;
+const btn = (act, text, off, label, cls = "") => `<button type="button" class="${cls}" id="b-${act}" data-act="${act}" ${off ? "disabled" : ""} ${label ? `aria-label="${label}"` : ""}>${text}</button>`;
+const item = (title, detail, state, actions = "") => `<div class="row item"><div><b>${title}</b><small>${detail}</small></div>${state ? `<span class="on">${state}</span>` : ""}${actions}</div>`;
+const card = (title, body, right = "") => `<section class="card"><div class="row head"><h2>${title}</h2>${right}</div>${body}</section>`;
+const save = (id) => `<div class="row" style="margin-top:12px"><button type="button" id="${id}" data-act="save">Save</button><small>${s.saved || (Object.keys(v).some((k) => JSON.stringify(v[k]) !== JSON.stringify(d[k])) ? "Not saved yet" : "")}</small></div>`;
+
+// --- groups and what they play
+const screen = (c = v) => Object.keys(HDMI).find((k) => c[k + ".on"] && c[k + ".use"] === "Video & Audio");
+const cecPorts = (c = v) => Object.keys(HDMI).filter((k) => c[k + ".cec"]);
+// A player is an audio group, or an output that is in no group. Each player plays its own thing.
+const players = () => [...Object.keys(OUTS).filter((k) => v[k + ".on"] && !v.groups.some((g) => g.outs.includes(k))).map((k) => ({ id: k, name: v[k + ".name"], outs: [k] })),
+  ...v.groups.map((g) => ({ ...g, group: true, outs: g.outs.filter((k) => v[k + ".on"]) })).filter((g) => g.outs.length)];
+const playerOf = (k) => players().find((p) => p.outs.includes(k));
+const main = (p) => s.main[p.id] ?? 45;
+const has = (p) => ({ phone: s.phone !== "off" && p.id === s.phoneOn, video: s.video !== "off" && !!screen() && p.outs.includes(screen()) });
+// The source of a group: the one that plays, else the one paused last.
+const source = (g) => { const h = has(g); return h.phone && s.phone === "playing" ? "phone" : h.video && s.video === "playing" ? "video" : h.phone && h.video ? s.last : h.phone ? "phone" : h.video ? "video" : null; };
+const isPlaying = (g) => { const x = source(g); return !!x && s[x] === "playing"; };
+const picture = () => { const k = screen(); return k === "hdmi2" ? ["off", "Nothing connected"] : !s.tv ? ["off", "TV is off"] : s.video !== "off" ? ["video", "Holiday in Rila.mp4"] : ["off", "Black screen"]; };
+const state = (k) => { const g = playerOf(k); return !v[k + ".on"] ? "off" : k === "hdmi2" ? "no signal" : !g || !isPlaying(g) ? "idle" : source(g) === "video" && k !== screen() ? "silent" : "playing"; };
+const badge = (t) => `<span class="badge ${t === "playing" ? "on" : ""}" ${t === "silent" ? 'title="Video sound plays only on the TV"' : ""}>${t}</span>`;
+
+function playing() {
+  const all = players();
+  if (!all.length) return card("Now playing", `<p class="muted">No output is on.</p>`);
+  const g = current(), src = source(g), on = isPlaying(g), pic = g.outs.includes(screen());
+  const tabs = all.length < 2 ? "" : `<div class="row" role="tablist" aria-label="Playing on" style="margin-bottom:12px">${all.map((x) => `<button type="button" role="tab" id="t-${x.id}" data-tab="${x.id}" aria-selected="${x.id === g.id}">${isPlaying(x) ? "&#x25B6;&#xFE0E; " : ""}${esc(x.name)}</button>`).join("")}</div>`;
+  const [title, by, stream] = src === "phone" ? ["Harvest Moon", "Neil Young — Harvest Moon", "Pixel 9 · SBC · 44.1 kHz · 2 ch"] : src === "video" ? ["Holiday in Rila.mp4", "Home Assistant", "H.264 · 1080p · AAC 48 kHz"] : ["Nothing playing", "", ""];
+  const [kind, shows] = pic ? picture() : [];
+  return card("Now playing", `${tabs}<div class="now">${pic ? `<div class="tv ${kind}"><span>${esc(shows)}</span></div>` : ""}<div style="flex:1 1 250px"><div class="track">${title}</div><small>${by}</small><small>${stream}</small>
+    ${s.held && pic ? `<small>Pixel 9 resumes after the video</small>` : ""}
+    <div class="row" style="margin-top:10px">${btn("prev", "&#x23EE;&#xFE0E;", !on || src !== "phone", "Previous")}${btn("play", "&#x25B6;&#xFE0E;", !src || on, "Play")}${btn("pause", "&#x275A;&#x275A;", !on, "Pause")}${btn("next", "&#x23ED;&#xFE0E;", !on || src !== "phone", "Next")}${pic ? btn("stop", "Stop", !src) : ""}</div></div></div>
+    <div class="row" style="margin-top:12px"><label for="main">Volume</label><input class="grow" type="range" id="main" data-main="${g.id}" value="${main(g)}"><span style="width:28px">${main(g)}</span></div>`);
+}
+
+function cecControls(k) {
+  return k === "hdmi2" ? `<div class="cec"><small>No TV or receiver found on HDMI 2</small></div>` : `<div class="cec">
+    <div class="row"><span class="grow">Input</span>${select("input", ["This board", "Tuner", "Game console"], true, "Input")}</div>
+    <div class="row"><span class="grow">TV <span class="muted">· ${s.tv ? "on" : "standby"}</span></span>${btn("tv", s.tv ? "Turn off" : "Turn on")}</div>
+    <div class="row"><span class="grow" style="flex-basis:130px">Receiver <span class="muted">· ${s.rxOn ? `on · volume ${s.rx}${s.mute ? ", muted" : ""}` : "standby"}</span></span>${btn("rxdown", "&minus;", !s.rxOn, "Receiver volume down")}${btn("rxup", "+", !s.rxOn, "Receiver volume up")}${btn("mute", s.mute ? "Unmute" : "Mute", !s.rxOn)}${select("from", ["This board", "TV", "Analog 1"], true, "Receiver sound from")}${btn("rx", s.rxOn ? "Turn off" : "Turn on")}</div></div>`;
+}
+
+function center() {
+  const row = (p, on) => {
+    const cec = p.outs.filter((k) => HDMI[k] && v[k + ".cec"]), open = s.open["cc-" + p.id];
+    return `<div class="player"><div class="vol">${cec.length ? `<button type="button" class="expand" id="x-${p.id}" data-expand="cc-${p.id}" aria-expanded="${!!open}">${esc(p.name)}</button>` : `<span class="plain">${esc(p.name)}</span>`}
+      ${on ? `<input type="range" id="cc-${p.id}" data-main="${p.id}" value="${main(p)}" aria-label="Volume ${esc(p.name)}"><span>${main(p)}</span>` : `<small>Output is off</small>`}</div>${open ? cec.map(cecControls).join("") : ""}</div>`;
+  };
+  // HDMI-CEC also works while the sound output is off.
+  const rest = Object.keys(HDMI).filter((k) => !v[k + ".on"] && v[k + ".cec"]).map((k) => row({ id: k, name: v[k + ".name"], outs: [k] }, false));
+  return card("Control center", players().map((p) => row(p, true)).join("") + rest.join("") || `<p class="muted">No output is on.</p>`);
+}
+
+function phones() {
+  const x = (n) => `<button type="button" class="big" aria-label="Remove ${n}">&#x2715;</button>`;
+  return card("Phones", `<p class="muted">${s.pairing ? `Visible as "${esc(v.bt)}" for ${v.pairSecs}s: pick it in the phone's Bluetooth settings.` : "Hidden. Paired phones can still connect."}</p>
+    ${cecPorts().length ? `<p class="muted">With a Bluetooth keyboard app on the phone, its arrow, OK and volume keys work as a TV remote.</p>` : ""}
+    ${item("Pixel 9", "A4:C3:F0:11:22:33 · keyboard", "", `<div class="row"><span class="badge on">${s.phone === "playing" ? "playing" : "connected"}</span>${s.phone === "playing" ? "" : `<button type="button" class="big" id="b-phone" data-act="phone">Play from here</button>`}<button type="button" class="big">Disconnect</button>${x("Pixel 9")}</div>`)}
+    ${item("Galaxy Tab", "5C:CB:99:44:55:66 · no keyboard: forget it on the phone and pair again from the keyboard app", "", `<div class="row"><button type="button" class="big">Connect</button>${x("Galaxy Tab")}</div>`)}
+    <div class="form" style="border-top:1px solid var(--line);padding-top:10px;margin:0">${players().length > 1 ? `<label for="phoneOn">Phones play on</label><select id="phoneOn">${players().map((p) => `<option value="${p.id}" ${p.id === s.phoneOn ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select>` : ""}
+    ${cecPorts().length ? `<label for="l-keys">Phone keys control</label><div>${select("keys", ["Living room TV (HDMI 1)", "Current input on HDMI 1", "Nothing"], true)}<small>Volume keys go to the receiver, or to the TV without one.</small></div>` : ""}</div>`, btn("pair", s.pairing ? "Stop pairing" : "Pair new phone"));
+}
+
+function outputs() {
+  const mixers = { jack: ["Software", "Hardware (auto)", "Hardware: DAC"], usb: ["Software", "Hardware (auto)"] };
+  const panel = (k) => {
+    const n = HDMI[k], video = n && d[k + ".use"] === "Video & Audio", cec = n && d[k + ".cec"];
+    const about = [OUTS[k], n && d[k + ".on"] ? d[k + ".use"] : "", cec ? "HDMI-CEC" : ""].filter(Boolean).join(" · ");
+    return `<details class="out" data-open="${k}" ${s.open[k] ? "open" : ""}><summary class="row"><span class="grow"><b>${esc(d[k + ".name"])}</b><small>${n ? `HDMI ${n} · ` : ""}${about}</small></span>${badge(state(k))}<label class="switch bare">${check(k + ".on", d[k + ".name"] + " on")}</label></summary>
+      ${form(field(k + ".name", "Name", "text", "", 'maxlength="40"'), n ? pick(k + ".use", "Use for", ["Audio", "Video & Audio"], "One output at a time can show video.") : "")}
+      ${sub("Audio", form(num(k + ".def", "Default volume", 0, 100), num(k + ".delay", "Delay (ms)", 0, 2000, "Lines up fast outputs with slow ones (TVs add 50–150 ms)."), pick(k + ".mixer", "Volume control", mixers[k] || ["Software"]),
+        k === "jack" && cecPorts(d).length ? pick("jack.rx", "Receiver input", ["Do not switch", "1", "2", "3", "4", "5", "6", "7", "8"], "For an analog or optical cable: HDMI-CEC cannot find these inputs.") : ""))}
+      ${video ? sub("Video", form(pick(k + ".mode", "Resolution", ["Automatic", "3840x2160, 60 Hz", "1920x1080, 60 Hz", "1920x1080, 50 Hz"]), pick(k + ".fit", "Photo size", ["Whole photo, blurred edges", "Whole photo, black edges", "Fill the screen"]), num(k + ".trim", "Lip sync (ms)", -500, 500, "If lips and sound do not match."))) : ""}
+      ${n ? sub("HDMI-CEC", toggle(k + ".cec", "Control the TV and receiver", `They show up in the control center and in Home Assistant.`) + (cec ? toggle(k + ".auto", "Turn on and switch to this board", "When something plays here, the receiver (or the TV without one, and always for video) turns on. When the phone disconnects, or after 30 minutes of silence, everything goes back as it was.")
+        + toggle(k + ".events", "Report HDMI-CEC actions over MQTT", `Remote keys, power and input changes seen on HDMI ${n} are published as MQTT events. Other apps and Home Assistant automations can act on them.`)
+        + toggle(k + ".controls", "Offer device controls over MQTT", `Home Assistant gets switches and buttons for the devices on HDMI ${n}: power, volume, mute, input and remote keys. Off: it only shows their state.`)
+        + toggle(k + ".system", "Act as the sound system", `The board takes the receiver role on HDMI ${n}. The TV then mutes its own speakers and sends its volume and mute keys here. Only without a receiver.`)
+        + (n === 1 ? ["TV", "Receiver"].map((t) => item(t, "Found on HDMI 1", "", `<div class="row"><button type="button">Rename</button><button type="button">Remove</button></div>`)).join("") : "") : "")) : ""}</details>`;
+  };
+  return card("Outputs", Object.keys(OUTS).map(panel).join("")
+    + toggle("keepHdmi", "Force keep HDMI ON", "For receivers that drop HDMI in standby or on input change. Changes the host's HDMI port settings until reboot or turned off; turn off before rewiring.")
+    + toggle("resetVol", "Reset output volumes to their defaults when playback starts after 5 minutes of silence") + save("save1") + groupList(), btn("defaults", "Default volumes"));
+}
+
+function groupList() {
+  const panel = (g) => `<details class="out" data-open="${g.id}" ${s.open[g.id] ? "open" : ""}><summary class="row"><span class="grow"><b>${esc(g.name)}</b><small>${g.outs.map((k) => esc(v[k + ".name"])).join(" + ")}</small></span></summary>
+    <div class="levels" style="margin:8px 0 12px">${g.outs.map((k) => `<div class="vol"><span>${esc(v[k + ".name"])}</span>${v[k + ".on"] ? `<input type="range" id="l-${k}.vol" value="${v[k + ".vol"]}" aria-label="Level of ${esc(v[k + ".name"])}"><span>${v[k + ".vol"]}</span>` : "<small>Off</small>"}</div>`).join("")}</div>
+    <div class="row"><button type="button" id="ge-${g.id}" data-edit="${g.id}">Edit</button><button type="button" id="gx-${g.id}" data-gdel="${g.id}">Remove</button></div></details>`;
+  return `<div class="sub" style="margin-top:16px"><div class="row head" style="margin:0"><h3>Groups</h3><button type="button" id="ge-new" data-edit="new">Create group</button></div><small>Devices in a group play the same sound, in sync. Open a group to set the level of each device.</small>${v.groups.map(panel).join("")}</div>`;
+}
+
+// The dialog to create or edit a group: a title and the devices.
+function openGroup(id) {
+  const g = v.groups.find((x) => x.id === id), dlg = $("dlg");
+  dlg.innerHTML = `<form method="dialog"><h2 id="dlgTitle">${g ? "Edit group" : "Create group"}</h2>
+    <div style="margin:12px 0"><label for="gTitle">Title</label><input type="text" id="gTitle" maxlength="40" value="${esc(g?.name || "")}" placeholder="For example: Speakers" autocomplete="off"></div>
+    <div id="gDevLabel">Devices</div><fieldset aria-labelledby="gDevLabel">${Object.keys(OUTS).map((k) => { const other = v.groups.find((x) => x !== g && x.outs.includes(k)), off = !v[k + ".on"] && !g?.outs.includes(k);
+      return `<label class="choice"><input type="checkbox" value="${k}" ${g?.outs.includes(k) ? "checked" : ""} ${off ? "disabled" : ""}><span class="grow">${esc(v[k + ".name"])}</span>${off ? "<small>off</small>" : other ? `<small>moves from ${esc(other.name)}</small>` : ""}</label>`; }).join("")}</fieldset>
+    <small style="margin-top:6px">Pick two or more.</small>
+    <div class="row" style="justify-content:flex-end;margin-top:14px"><button type="button" id="gCancel">Cancel</button><button id="gOk">${g ? "Save" : "Create"}</button></div></form>`;
+  const picked = () => [...dlg.querySelectorAll(":checked")].map((x) => x.value);
+  const valid = () => { $("gOk").disabled = !$("gTitle").value.trim() || picked().length < 2; };
+  dlg.oninput = valid; valid();
+  $("gCancel").onclick = () => dlg.close();
+  dlg.querySelector("form").onsubmit = (e) => { // a device is in one group at most
+    e.preventDefault();
+    const outs = picked(), name = $("gTitle").value.trim(), nid = g?.id || "g" + (Math.max(0, ...v.groups.map((x) => +x.id.slice(1))) + 1);
+    const next = v.groups.map((x) => (x === g ? { ...g, name, outs } : { ...x, outs: x.outs.filter((k) => !outs.includes(k)) }));
+    setGroups(g ? next : [...next, { id: nid, name, outs }]);
+    s.open[nid] = true; dlg.close(); draw();
+  };
+  dlg.showModal(); $("gTitle").focus();
+}
+// Groups are saved at once. One with fewer than two devices is not a group any more.
+function setGroups(groups) { const before = phoneDevice(); live("groups", groups.filter((g) => g.outs.length > 1)); tidy(before); }
+
+function settings() {
+  const k = screen(d);
+  return card("Settings", form(field("gateway", "Gateway name", "text", "In the TV's input list (first 14 characters), Home Assistant and other apps."),
+      `<label>Bluetooth name</label><div><div class="row"><b>${esc(v.bt)}</b><button type="button">Change</button></div><small>The adapter's name: phones see it.</small></div>`)
+    + sub("Audio", form(pick("quality", "Quality", ["Wi-Fi friendly (bitpool 35)", "Balanced (45)", "Max quality (53)"]), num("latency", "Buffer (ms)", 40, 1000), num("maxVol", "Max volume", 1, 100), num("pairSecs", "Pairing window (s)", 10, 600))
+      + toggle("multipoint", "Two phones connected at once (the one that plays last wins). Off: a newly connected phone replaces the old one.") + toggle("reconnect", "Reconnect last phone at start") + toggle("resume", "Resume phone after Home Assistant playback") + toggle("dlna", "DLNA renderer (Home Assistant / Music Assistant playback)"))
+    + (k ? sub("Video", form(pick("stay", "A photo stays", ["1 minute", "10 minutes", "Until something else plays"]), pick("decode", "Video decoder", ["Automatic", "Software only"]))) : "")
+    + (cecPorts(d).length ? sub("HDMI-CEC", form(pick("tvType", "Shows up on the TV as", ["Player", "Recorder", "Tuner"], "Change only if the TV hides the board or its menu."))) : "") + save("save2"));
+}
+
+const connections = () => card("Connections", item("MQTT broker", "host.docker.internal:1883", "connected") + item("bluetooth-to-speaker", '"Kitchen" · version 1.3.3', "online"));
+const diagnostics = () => `<details class="card" data-open="diag" ${s.open.diag ? "open" : ""}><summary>Diagnostics</summary><dl>${cecPorts().map((k) => `<dt>HDMI ${HDMI[k]}</dt><dd>/dev/cec${HDMI[k] - 1}, address 1.0.0.0</dd>`).join("")}${screen() ? "<dt>Screen</dt><dd>HDMI-A-1, 3840x2160 at 60 Hz, software video decoder</dd>" : ""}<dt>Bluetooth adapter</dt><dd>hci0</dd><dt>Sound</dt><dd>0 decode errors, 0 underruns</dd><dt>Page password</dt><dd>Not set: anyone on your network can open this page. Set WEB_PASSWORD when installing to require one.</dd><dt>Open sessions</dt><dd>None</dd></dl><h3>Events</h3><div id="log">18:42:10 HDMI 1 tv power on<br>18:42:12 HDMI 1 source: this board<br>18:43:05 HDMI 1 key: volume up</div></details>`;
+
+// --- actions. On one player the latest one gets the sound; players do not affect each other.
+const same = () => !!screen() && playerOf(screen())?.id === s.phoneOn;
+const start = (x) => { const other = x === "phone" ? "video" : "phone"; if (same() && s[other] === "playing") { s[other] = "paused"; s.held = x === "video" && v.resume; } else if (x === "phone") s.held = false; s[x] = "playing"; s.last = x; if (x === "video") s.tv = true; };
+const current = () => players().find((p) => p.id === s.tab) || players()[0];
+const phoneDevice = () => players().find((p) => p.id === s.phoneOn)?.outs[0];
+const live = (k, x) => { v[k] = x; d[k] = x; };
+const acts = {
+  phone() { start("phone"); }, play() { start(source(current())); }, pause() { const x = source(current()); s[x] = "paused"; s.last = x; s.held = false; },
+  stop() { const x = source(current()); s[x] = "off"; if (x === "video" && s.held) { s.phone = "playing"; s.held = false; } },
+  tv() { s.tv = !s.tv; if (!s.tv && s.video === "playing") s.video = "paused"; }, rx() { s.rxOn = !s.rxOn; }, rxup() { s.rx++; }, rxdown() { s.rx--; }, mute() { s.mute = !s.mute; },
+  pair() { s.pairing = !s.pairing; }, defaults() { for (const k in OUTS) { live(k + ".vol", v[k + ".def"]); if (playerOf(k) && !playerOf(k).group) s.main[k] = v[k + ".def"]; } },
+  save() { const before = phoneDevice(); v = { ...d }; tidy(before); s.saved = "Saved."; clearTimeout(acts.timer); acts.timer = setTimeout(() => { s.saved = ""; draw(); }, 3000); },
+};
+// After outputs or groups changed: the phone's music follows the device it was playing on.
+function tidy(device) {
+  if (!players().some((p) => p.id === s.phoneOn)) {
+    const p = device && playerOf(device);
+    if (!p && s.phone === "playing") s.phone = "paused";
+    s.phoneOn = (p || players()[0])?.id || "";
+  }
+  if (!screen()) { s.video = "off"; s.held = false; }
+  oneSource();
+}
+function oneSource() { if (same() && s.phone === "playing" && s.video === "playing") s[s.last === "phone" ? "video" : "phone"] = "paused"; }
+function draw() {
+  const focus = document.activeElement?.id;
+  $("title").textContent = v.bt;
+  $("app").innerHTML = playing() + center() + phones() + outputs() + settings() + connections() + diagnostics();
+  if (focus) $(focus)?.focus({ preventScroll: true });
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.tab) s.tab = b.dataset.tab; else if (b.dataset.expand) s.open[b.dataset.expand] = !s.open[b.dataset.expand]; else if (b.dataset.edit) return openGroup(b.dataset.edit); else if (b.dataset.gdel) setGroups(v.groups.filter((g) => g.id !== b.dataset.gdel)); else if (typeof acts[b.dataset.act] === "function") acts[b.dataset.act](); else return;
+  draw();
+});
+document.addEventListener("change", (e) => {
+  const t = e.target, k = t.id.slice(2), x = t.type === "checkbox" ? t.checked : t.type === "number" || t.type === "range" ? +t.value : t.value;
+  if (t.dataset.main) s.main[t.dataset.main] = x;
+  else if (t.id === "phoneOn") { s.phoneOn = x; s.last = "phone"; oneSource(); }
+  else if (!(k in v)) return;
+  else if (t.id.startsWith("l-")) { const before = phoneDevice(); live(k, x); tidy(before); }
+  else { d[k] = x; s.saved = ""; if (x === "Video & Audio") d[k === "hdmi1.use" ? "hdmi2.use" : "hdmi1.use"] = "Audio"; }
+  draw();
+});
+document.addEventListener("toggle", (e) => { if (e.target.dataset?.open) s.open[e.target.dataset.open] = e.target.open; }, true);
+if (location.hash.length > 1) for (const k of location.hash.slice(1).split("-")) s.open[k] = true; // #hdmi1-jack opens panels
+draw();
+// A new version keeps the state of an open page.
+window.claude?.hot?.ready?.((h) => { if (h.v?.groups) { for (const k in v) { if (k in h.v) v[k] = h.v[k]; if (k in h.d) d[k] = h.d[k]; } s = { ...s, ...h.s }; draw(); } });
+window.claude?.hot?.snapshot?.(() => ({ s, v, d }));
+}
+</script>
+</body></html>
