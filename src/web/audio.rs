@@ -1,6 +1,7 @@
 //! Web UI and JSON API.
 
-use crate::audio::app::{App, BtCmd};
+use crate::application::bluetooth::Command;
+use crate::audio::app::App;
 use crate::domain::settings::{safe_alsa_device, safe_alsa_mixer};
 use crate::web::audio_settings::AudioPage;
 use axum::extract::{ConnectInfo, Path, Request, State};
@@ -222,7 +223,7 @@ async fn bluetooth_name(State(app): State<Arc<App>>, Json(req): Json<NameReq>) -
     if name.is_empty() {
         return StatusCode::BAD_REQUEST;
     }
-    let _ = app.bt_tx.send(BtCmd::Rename(name));
+    app.bluetooth.send(Command::Rename(name));
     StatusCode::NO_CONTENT
 }
 
@@ -232,12 +233,12 @@ async fn run_checks(State(app): State<Arc<App>>) -> StatusCode {
 }
 
 async fn pair(State(app): State<Arc<App>>) -> StatusCode {
-    let _ = app.bt_tx.send(BtCmd::OpenPairing);
+    app.bluetooth.send(Command::OpenPairing);
     StatusCode::NO_CONTENT
 }
 
 async fn pair_cancel(State(app): State<Arc<App>>) -> StatusCode {
-    let _ = app.bt_tx.send(BtCmd::ClosePairing);
+    app.bluetooth.send(Command::ClosePairing);
     StatusCode::NO_CONTENT
 }
 
@@ -284,7 +285,7 @@ async fn restore_volumes(State(app): State<Arc<App>>) -> StatusCode {
 async fn media(State(app): State<Arc<App>>, Path(action): Path<String>) -> StatusCode {
     match action.as_str() {
         "play" | "pause" | "next" | "previous" => {
-            let _ = app.bt_tx.send(BtCmd::Media(action));
+            app.bluetooth.send(Command::Media(action));
             StatusCode::NO_CONTENT
         }
         _ => StatusCode::NOT_FOUND,
@@ -297,14 +298,14 @@ async fn device(State(app): State<Arc<App>>, Path((addr, action)): Path<(String,
         return StatusCode::BAD_REQUEST;
     }
     let cmd = match action.as_str() {
-        "connect" => BtCmd::Connect(addr),
-        "disconnect" => BtCmd::Disconnect(addr),
-        "remove" => BtCmd::Remove(addr),
+        "connect" => Command::Connect(addr),
+        "disconnect" => Command::Disconnect(addr),
+        "remove" => Command::Remove(addr),
         // Ask that phone to play (AVRCP); its stream then takes over the speaker.
-        "play" => BtCmd::Resume(addr),
+        "play" => Command::Resume(addr),
         _ => return StatusCode::NOT_FOUND,
     };
-    let _ = app.bt_tx.send(cmd);
+    app.bluetooth.send(cmd);
     StatusCode::NO_CONTENT
 }
 

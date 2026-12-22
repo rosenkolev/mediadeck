@@ -121,7 +121,7 @@ impl OutputGroup {
                 let handle = std::thread::Builder::new()
                     .name(format!("out-{idx}"))
                     .spawn(move || {
-                        crate::bluetooth::a2dp::raise_priority();
+                        crate::bluetooth::bluez::raise_priority();
                         writer(app, o, r, rate, channels, latency_ms)
                     })
                     .ok();

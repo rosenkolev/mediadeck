@@ -2,12 +2,13 @@
 
 use crate::application::settings::SettingsService;
 use crate::cec::catalog::Model;
+use crate::domain::bluetooth::PhoneEvent;
 use crate::domain::settings::{Settings, TvPort};
 use crate::mqtt::peerlink::Event;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, watch, Notify};
@@ -46,8 +47,6 @@ impl Problem {
 pub struct Peer {
     pub info: crate::mqtt::peerlink::Info,
     pub online: bool,
-    /// bluetooth-to-speaker's pairing window is open (from its state).
-    pub pairing: bool,
 }
 
 /// One gateway per HDMI port: its own CEC adapter, catalog, sessions, MQTT entities and data folder.
@@ -73,17 +72,12 @@ pub struct App {
     pub changed: watch::Sender<u64>,
     /// Commands for one device run one at a time.
     device_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    pub pairing_until: AtomicU64,
-    pub pair_request: Notify,
-    /// When pairing was asked for (unix seconds): a request that waited while BlueZ was
-    /// away is dropped instead of opening the window much later.
-    pub pair_asked_at: AtomicU64,
     /// Machine id of the host, from D-Bus: tells which peers run on this host.
     pub host_id: Mutex<String>,
     save_requested: Notify,
     /// One writer of the data files at a time (the saver task and the stop).
     flushing: Mutex<()>,
-    /// Publishes to MQTT from outside the MQTT task (pairing through the speaker).
+    /// Publishes to MQTT from outside the MQTT task.
     pub mqtt: Mutex<Option<rumqttc::AsyncClient>>,
     /// The broker ("host:port") while connected.
     pub mqtt_broker: Mutex<Option<String>>,
@@ -91,8 +85,6 @@ pub struct App {
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Set by start(), cleared by stop().
     started: std::sync::atomic::AtomicBool,
-    /// Each pairing window gets a number; a newer window or a stop ends the older one.
-    pub pair_gen: AtomicU64,
     /// Every port's gateway, set once the web server starts.
     pub board: std::sync::OnceLock<Vec<Arc<App>>>,
     pub published: Mutex<crate::mqtt::cec::Published>,
@@ -126,9 +118,6 @@ impl App {
             events: broadcast::channel(256).0,
             changed: watch::channel(0).0,
             device_locks: Mutex::new(HashMap::new()),
-            pairing_until: AtomicU64::new(0),
-            pair_request: Notify::new(),
-            pair_asked_at: AtomicU64::new(0),
             host_id: Mutex::new(String::new()),
             save_requested: Notify::new(),
             flushing: Mutex::new(()),
@@ -136,7 +125,6 @@ impl App {
             mqtt_broker: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             started: std::sync::atomic::AtomicBool::new(false),
-            pair_gen: AtomicU64::new(0),
             board: std::sync::OnceLock::new(),
             published: Mutex::default(),
             hdmi,
@@ -230,10 +218,6 @@ impl App {
         self.ports().iter().for_each(|a| a.set_problem(p.clone()));
     }
 
-    pub fn clear_board_problem(self: &Arc<Self>, id: &str) {
-        self.ports().iter().for_each(|a| a.clear_problem(id));
-    }
-
     /// This port's name: the gateway name, plus " HDMI N" when the board has more than one port.
     pub fn name(&self) -> String {
         let name = self.cfg().name.clone();
@@ -261,12 +245,6 @@ impl App {
     pub fn update_port(&self, change: impl FnOnce(&mut TvPort)) {
         let key = self.key.clone();
         self.settings.update(|s| change(s.tv.entry(key).or_default()));
-    }
-
-    /// Ask the board's pairing task to open the window.
-    pub fn ask_pairing(&self) {
-        self.pair_asked_at.store(now(), Ordering::Relaxed);
-        self.pair_request.notify_one();
     }
 
     pub fn notify(&self) {
@@ -329,10 +307,6 @@ impl App {
         self.problems.lock().unwrap().clone()
     }
 
-    pub fn pairing_open(&self) -> bool {
-        self.pairing_until.load(Ordering::Relaxed) > now()
-    }
-
     pub fn info(&self) -> crate::mqtt::peerlink::Info {
         let cfg = self.cfg();
         let url = crate::net::local_ip()
@@ -390,8 +364,27 @@ impl App {
             "sessions": self.sessions.lock().unwrap().list(),
             "peers": self.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
             "problems": self.problems(),
-            "pairing_secs_left": self.pairing_until.load(Ordering::Relaxed).saturating_sub(now()),
         })
+    }
+}
+
+/// Phones connecting and disconnecting, as `phone` events of the port that gets the keys.
+pub async fn report_phones(main: Arc<App>, mut events: tokio::sync::broadcast::Receiver<PhoneEvent>) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        let (phone, connected) = match events.recv().await {
+            Ok(PhoneEvent::Connected(p)) => (p, true),
+            Ok(PhoneEvent::Disconnected(p)) => (p, false),
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => return,
+        };
+        if !phone.is_phone {
+            continue;
+        }
+        log::info!("phone \"{}\" {}", phone.name, if connected { "connected" } else { "disconnected" });
+        let value = serde_json::json!({ "phone": phone.name, "connected": connected });
+        let event = crate::mqtt::peerlink::Event { kind: "phone".into(), value: Some(value), ..Default::default() };
+        main.keys_port().emit(vec![event]);
     }
 }
 

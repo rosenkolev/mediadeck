@@ -1,6 +1,7 @@
 //! MQTT with Home Assistant discovery.
 
-use crate::audio::app::{App, BtCmd};
+use crate::application::bluetooth::Command;
+use crate::audio::app::App;
 use crate::checks::{Level, Problem};
 use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS};
 use serde_json::json;
@@ -115,7 +116,7 @@ pub async fn run(app: Arc<App>) {
                     // "pair" and "pair_cancel": bluetooth-to-hdmi-cec and scripts.
                     "pairing" | "pair" | "pair_cancel" => {
                         let open = if cmd == "pairing" { payload.eq_ignore_ascii_case("ON") } else { cmd == "pair" };
-                        let _ = app.bt_tx.send(if open { BtCmd::OpenPairing } else { BtCmd::ClosePairing });
+                        app.bluetooth.send(if open { Command::OpenPairing } else { Command::ClosePairing });
                     }
                     "volume" => {
                         if let Ok(v) = payload.parse::<f32>() {
@@ -126,13 +127,12 @@ pub async fn run(app: Arc<App>) {
                     }
                     "media" => {
                         if ["play", "pause", "next", "previous"].contains(&payload.as_str()) {
-                            let _ = app.bt_tx.send(BtCmd::Media(payload));
+                            app.bluetooth.send(Command::Media(payload));
                         }
                     }
                     "disconnect" => {
-                        let active = app.status.lock().unwrap().active_device.clone();
-                        if let Some(a) = active {
-                            let _ = app.bt_tx.send(BtCmd::Disconnect(a));
+                        if let Some(a) = app.bluetooth.active() {
+                            app.bluetooth.send(Command::Disconnect(a));
                         }
                     }
                     _ => {}
@@ -204,12 +204,13 @@ fn supervisor_mqtt() -> Option<SupervisorMqtt> {
 
 fn state_json(app: &App) -> String {
     let st = app.status.lock().unwrap().clone();
-    let phone = st
-        .active_device
-        .as_ref()
-        .and_then(|a| st.devices.iter().find(|d| &d.address == a))
-        .map(|d| d.name.clone())
-        .or_else(|| st.devices.iter().find(|d| d.connected).map(|d| d.name.clone()))
+    let phones = app.bluetooth.phones();
+    let active = app.bluetooth.active();
+    let phone = phones
+        .iter()
+        .find(|p| Some(&p.address) == active.as_ref())
+        .or_else(|| phones.iter().find(|p| p.connected))
+        .map(|p| p.name.clone())
         .unwrap_or_else(|| "none".into());
     let track = match app.output.current() {
         crate::audio::app::Source::Network => st.network.map(|n| n.title).unwrap_or_default(),
@@ -242,7 +243,7 @@ fn state_json(app: &App) -> String {
         "playback": crate::mqtt::link::playback(app),
         "phone": phone,
         "track": track,
-        "pairing": app.pairing_open(),
+        "pairing": app.bluetooth.pairing_open(crate::audio::app::now()),
         "outputs": outputs,
         "output_volumes": output_volumes,
     })

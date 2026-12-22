@@ -1,6 +1,8 @@
 //! Web UI and JSON API (design section 12).
 
+use crate::application::bluetooth::{Bluetooth, Command};
 use crate::cec::gateway::App;
+use crate::domain::bluetooth::Phone;
 use crate::web::cec_settings::TvPage;
 use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
@@ -10,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -20,11 +22,14 @@ use std::sync::Arc;
 const INGRESS_PROXY: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 30, 32, 2));
 
 const INDEX: &str = include_str!("../../web/cec.html");
+/// BlueZ limit for an adapter name.
+const MAX_BLUETOOTH_NAME: usize = 248;
 
 /// The HDMI ports, each with its gateway, and the one that handles pairing.
 struct Board {
     gateways: Vec<Arc<App>>,
     main: Arc<App>,
+    bluetooth: Arc<Bluetooth>,
 }
 
 impl Board {
@@ -40,9 +45,9 @@ impl Board {
 
 /// One web server for the board. Each port's API is under `/cec{N}/api/...`; the board's
 /// own calls (ports, settings, pairing, the health check) are under `/api/...`.
-pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>) {
+pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>, bluetooth: Arc<Bluetooth>) {
     let port = main.cfg().web.tv_port;
-    let board = Arc::new(Board { gateways: gateways.clone(), main });
+    let board = Arc::new(Board { gateways: gateways.clone(), main, bluetooth });
     let mut router = Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
         .route("/api/info", get(|State(b): State<Arc<Board>>| async move { Json(b.main.info()) }))
@@ -113,18 +118,15 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
     // MQTT and peers are seen through a running port.
     let live = main.keys_port();
     let cfg = main.cfg();
-    let pairing = main.pairing_until.load(std::sync::atomic::Ordering::Relaxed);
     Json(json!({
         "name": cfg.name,
         "version": crate::VERSION,
         "ports": ports,
-        "pairing_secs_left": pairing.saturating_sub(crate::cec::gateway::now()),
-        // bluetooth-to-speaker on this host pairs: its window, without a countdown.
-        "speaker_pairing": crate::bluetooth::phones::speaker_pairing(main).is_some(),
+        "pairing_secs_left": board.bluetooth.pairing_secs_left(crate::cec::gateway::now()),
         "keys_port": main.keys_port().hdmi + 1,
         "mqtt": { "enabled": cfg.mqtt.enabled, "broker": live.mqtt_broker.lock().unwrap().clone() },
         "bluetooth_adapter": cfg.bluetooth.adapter,
-        "bluetooth_name": crate::bluetooth::phones::name(main).await,
+        "bluetooth_name": cfg.name,
         "password": !cfg.web.password.is_empty(),
         "peers": live.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
     }))
@@ -413,37 +415,57 @@ async fn put_board_config(State(board): State<Arc<Board>>, Json(page): Json<TvPa
     ok()
 }
 
-async fn phones() -> Json<Vec<crate::bluetooth::phones::Phone>> {
-    Json(crate::bluetooth::phones::phones().await)
+/// A paired phone as the page shows it.
+#[derive(Serialize)]
+struct PhoneView {
+    /// Lower case.
+    address: String,
+    name: String,
+    connected: bool,
+    keyboard: bool,
+}
+
+impl From<Phone> for PhoneView {
+    fn from(p: Phone) -> Self {
+        let name = if p.name.is_empty() { p.address.clone() } else { p.name };
+        PhoneView { address: p.address.to_lowercase(), name, connected: p.connected, keyboard: p.keyboard }
+    }
+}
+
+/// Paired phones: the only devices whose keys go to the TV.
+async fn phones(State(board): State<Arc<Board>>) -> Json<Vec<PhoneView>> {
+    Json(board.bluetooth.phones().into_iter().filter(|p| p.is_phone).map(PhoneView::from).collect())
 }
 
 async fn phone_action(State(board): State<Arc<Board>>, Path((address, action)): Path<(String, String)>) -> Response {
-    match crate::bluetooth::phones::phone_action(&board.main, &address.to_lowercase(), &action).await {
-        Ok(true) => StatusCode::NO_CONTENT.into_response(),
-        Ok(false) => StatusCode::NOT_FOUND.into_response(),
-        Err(e) => refused(&format!("Bluetooth: {e}")),
-    }
+    let Some(phone) = board.bluetooth.phone(&address) else { return StatusCode::NOT_FOUND.into_response() };
+    let command = match action.as_str() {
+        "connect" => Command::Connect(phone.address),
+        "disconnect" => Command::Disconnect(phone.address),
+        "remove" => Command::Remove(phone.address),
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    board.bluetooth.send(command);
+    StatusCode::NO_CONTENT.into_response()
 }
 
-/// Rename the Bluetooth adapter; bluetooth-to-speaker shows the new name too.
+/// Rename the Bluetooth adapter: the name everywhere.
 async fn bluetooth_name(State(board): State<Arc<Board>>, Json(req): Json<NameReq>) -> Response {
-    let name: String = req.name.trim().chars().take(248).collect();
+    let name: String = req.name.trim().chars().take(MAX_BLUETOOTH_NAME).collect();
     if name.is_empty() {
         return refused("Enter a name");
     }
-    match crate::bluetooth::phones::rename(&board.main, &name).await {
-        Ok(()) => ok(),
-        Err(e) => refused(&format!("Bluetooth: {e}")),
-    }
+    board.bluetooth.send(Command::Rename(name));
+    ok()
 }
 
 async fn stop_pairing(State(board): State<Arc<Board>>) -> StatusCode {
-    crate::bluetooth::phones::stop_pairing(&board.main).await;
+    board.bluetooth.send(Command::ClosePairing);
     StatusCode::NO_CONTENT
 }
 
 async fn pair(State(board): State<Arc<Board>>) -> StatusCode {
-    board.main.ask_pairing();
+    board.bluetooth.send(Command::OpenPairing);
     StatusCode::NO_CONTENT
 }
 

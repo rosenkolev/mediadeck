@@ -1,10 +1,13 @@
-//! BlueZ over D-Bus: A2DP sink endpoint, pairing agent, pairing window, AVRCP.
+//! The BlueZ session: A2DP sink endpoint, pairing agent, pairing window, AVRCP, and the list
+//! of paired phones. The only client of BlueZ; others use the `Bluetooth` handle.
 //!
 //! Uses only a unique bus name (no well-known name), so no host D-Bus policy file is needed.
 
-use crate::audio::app::{App, BtCmd, DeviceInfo, Source};
+use crate::application::bluetooth::{Adapter, Bluetooth, Command};
+use crate::audio::app::{now, App, Source};
 use crate::audio::player::{run_bt_stream, Lease};
 use crate::checks::{Level, Problem};
+use crate::domain::bluetooth::{from_avrcp, is_phone, to_avrcp, Connections, PairingWindow, Phone, QuickDrops};
 use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -18,8 +21,10 @@ use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 const BLUEZ: &str = "org.bluez";
 const A2DP_SINK_UUID: &str = "0000110b-0000-1000-8000-00805f9b34fb";
-const ENDPOINT_PATH: &str = "/io/bluetooth_to_speaker/sbc_sink";
-const AGENT_PATH: &str = "/io/bluetooth_to_speaker/agent";
+const ENDPOINT_PATH: &str = "/io/mediadeck/sbc_sink";
+const AGENT_PATH: &str = "/io/mediadeck/agent";
+/// UUID prefix of the HID profile: the phone pairs as a keyboard.
+const HID_UUID_PREFIX: &str = "00001124-";
 const IF_ADAPTER: &str = "org.bluez.Adapter1";
 const IF_DEVICE: &str = "org.bluez.Device1";
 const IF_TRANSPORT: &str = "org.bluez.MediaTransport1";
@@ -94,12 +99,12 @@ enum AgentError {
 }
 
 struct Agent {
-    app: Arc<App>,
+    bluetooth: Arc<Bluetooth>,
 }
 
 impl Agent {
     fn allow_pairing(&self, device: &ObjectPath<'_>) -> Result<(), AgentError> {
-        if self.app.pairing_open() {
+        if self.bluetooth.pairing_open(now()) {
             log::info!("pairing accepted: {}", addr_of(device.as_str()));
             Ok(())
         } else {
@@ -145,7 +150,7 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let paired =
             get_prop(conn, device.as_str(), IF_DEVICE, "Paired").await.ok().and_then(|v| v_bool(&v)).unwrap_or(false);
-        if paired || self.app.pairing_open() {
+        if paired || self.bluetooth.pairing_open(now()) {
             Ok(())
         } else {
             Err(AgentError::Rejected("unknown device".into()))
@@ -157,11 +162,11 @@ impl Agent {
 
 // ---------------------------------------------------------------- task
 
-pub async fn run(app: Arc<App>, mut rx: mpsc::UnboundedReceiver<BtCmd>) {
+pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>, mut rx: mpsc::UnboundedReceiver<Command>) {
     let mut first = true;
     let mut last_error = String::new();
     loop {
-        match session(&app, &mut rx, first).await {
+        match session(&app, &bluetooth, &mut rx, first).await {
             Ok(()) => {
                 log::warn!("bluez went away, reconnecting");
                 last_error.clear();
@@ -198,10 +203,7 @@ pub async fn run(app: Arc<App>, mut rx: mpsc::UnboundedReceiver<BtCmd>) {
             }
         }
         first = false;
-        app.update_status(|s| {
-            s.bluez_ok = false;
-            s.adapter_ok = false;
-        });
+        bluetooth.set_adapter(Adapter::default());
         app.output.stop_source(Source::Bluetooth);
         // Drain commands that make no sense without BlueZ.
         while rx.try_recv().is_ok() {}
@@ -214,24 +216,15 @@ struct Transport {
     stop: Option<Arc<AtomicBool>>,
 }
 
-/// Max phones connected at once in multipoint mode.
-const MAX_CONNECTED: usize = 2;
-/// After a switch, the old device may not take the speaker back for this long.
-const SWITCH_GUARD: Duration = Duration::from_secs(5);
-
 struct Session<'a> {
     app: &'a Arc<App>,
+    bluetooth: &'a Arc<Bluetooth>,
     conn: Connection,
     adapter: String,
     transports: HashMap<String, Transport>,
     pairing_was_open: bool,
-    /// When each device connected, and how often a paired one dropped at once while the
-    /// pairing window was open (it forgot us: the pairing is stale).
-    connected_at: HashMap<String, std::time::Instant>,
-    quick_drops: HashMap<String, u32>,
-    /// Connected device addresses, oldest first.
-    connected: Vec<String>,
-    switched_away: HashMap<String, std::time::Instant>,
+    quick_drops: QuickDrops,
+    connections: Connections,
     /// Addresses of paired devices.
     known: std::collections::HashSet<String>,
     /// A2DP sink transports that just appeared, to tell ours from another program's.
@@ -242,7 +235,12 @@ struct Session<'a> {
     restart: Option<&'static str>,
 }
 
-async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first: bool) -> zbus::Result<()> {
+async fn session(
+    app: &Arc<App>,
+    bluetooth: &Arc<Bluetooth>,
+    rx: &mut mpsc::UnboundedReceiver<Command>,
+    first: bool,
+) -> zbus::Result<()> {
     let cfg = app.cfg();
     let conn = Connection::system().await?;
     let adapter = format!("/org/bluez/{}", cfg.bluetooth.adapter);
@@ -288,10 +286,7 @@ async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first:
             .fix_owned(vec![format!("# set BT_ADAPTER={} (or \"adapter\" in config.json)", others[0])])
         };
         app.set_problem(p.help("bluez-not-reachable-or-no-adapter"));
-        app.update_status(|s| {
-            s.bluez_ok = true;
-            s.adapter_ok = false;
-        });
+        bluetooth.set_adapter(Adapter { bluez: true, ..Default::default() });
         return Err(zbus::Error::Failure(format!("adapter {adapter} not found")));
     }
 
@@ -309,10 +304,7 @@ async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first:
                 .fix(&["sudo rfkill unblock bluetooth", "bluetoothctl power on"])
                 .help("bluez-not-reachable-or-no-adapter"),
             );
-            app.update_status(|s| {
-                s.bluez_ok = true;
-                s.adapter_ok = false;
-            });
+            bluetooth.set_adapter(Adapter { bluez: true, ..Default::default() });
             return Err(e);
         }
     }
@@ -338,13 +330,11 @@ async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first:
         .await?;
 
     // Pairing agent.
-    conn.object_server().at(AGENT_PATH, Agent { app: app.clone() }).await?;
+    conn.object_server().at(AGENT_PATH, Agent { bluetooth: bluetooth.clone() }).await?;
     let agent_path = ObjectPath::try_from(AGENT_PATH)?;
     call(&conn, "/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", &(agent_path.clone(), "NoInputNoOutput"))
         .await?;
-    // "passive": another program on this host is the default pairing agent and pairs
-    // phones. bluetooth-to-hdmi-cec steps back by itself, so the speaker normally stays
-    // "default".
+    // "passive": another program on this host is the default pairing agent and pairs phones.
     if cfg.bluetooth.agent != "passive" {
         if let Err(e) =
             call(&conn, "/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", &(agent_path,)).await
@@ -354,29 +344,23 @@ async fn session(app: &Arc<App>, rx: &mut mpsc::UnboundedReceiver<BtCmd>, first:
     }
 
     log::info!("bluez ready: adapter {adapter} ({address}), name \"{}\"", app.cfg().name);
-    app.update_status(|s| {
-        s.bluez_ok = true;
-        s.adapter_ok = true;
-        s.adapter_address = address;
-    });
+    bluetooth.set_adapter(Adapter { bluez: true, ready: true, address });
 
     let mut sess = Session {
         app,
+        bluetooth,
         conn: conn.clone(),
         adapter,
         transports: HashMap::new(),
         pairing_was_open: false,
-        connected_at: HashMap::new(),
-        quick_drops: HashMap::new(),
-        connected: Vec::new(),
-        switched_away: HashMap::new(),
+        quick_drops: QuickDrops::default(),
+        connections: Connections::default(),
         known: Default::default(),
         new_transports: Vec::new(),
         restart: None,
     };
     sess.refresh_devices().await;
-    sess.connected =
-        app.status.lock().unwrap().devices.iter().filter(|d| d.connected).map(|d| d.address.clone()).collect();
+    sess.connections.set(bluetooth.phones().into_iter().filter(|p| p.connected).map(|p| p.address).collect());
 
     if first && cfg.bluetooth.reconnect_on_start {
         if let Ok(addr) = std::fs::read_to_string(app.data_dir.join("last_device")) {
@@ -437,21 +421,15 @@ impl Session<'_> {
     async fn refresh_devices(&mut self) {
         let Ok(objects) = managed_objects(&self.conn).await else { return };
         let prefix = format!("{}/", self.adapter);
-        let mut devices: Vec<DeviceInfo> = objects
+        let phones: Vec<Phone> = objects
             .iter()
             .filter(|(p, _)| p.as_str().starts_with(&prefix))
             .filter_map(|(_, ifs)| ifs.get(IF_DEVICE))
             .filter(|d| d.get("Paired").and_then(v_bool).unwrap_or(false))
-            .map(|d| DeviceInfo {
-                address: d.get("Address").and_then(v_str).unwrap_or_default(),
-                name: d.get("Alias").and_then(v_str).unwrap_or_default(),
-                connected: d.get("Connected").and_then(v_bool).unwrap_or(false),
-                trusted: d.get("Trusted").and_then(v_bool).unwrap_or(false),
-            })
+            .map(phone_of)
             .collect();
-        devices.sort_by(|a, b| b.connected.cmp(&a.connected).then(a.name.cmp(&b.name)));
-        self.known = devices.iter().map(|d| d.address.clone()).collect();
-        self.app.update_status(|s| s.devices = devices);
+        self.known = phones.iter().map(|p| p.address.clone()).collect();
+        self.bluetooth.set_phones(phones);
     }
 
     /// Signals about a device that is not ours (BLE sensors seen by Home Assistant's scanner
@@ -461,7 +439,9 @@ impl Session<'_> {
             return true; // adapter, BlueZ root
         }
         let addr = addr_of(path);
-        self.app.pairing_open() || self.known.contains(&addr) || self.transports.values().any(|t| t.device == path)
+        self.bluetooth.pairing_open(now())
+            || self.known.contains(&addr)
+            || self.transports.values().any(|t| t.device == path)
     }
 
     async fn on_signal(&mut self, msg: &Message) {
@@ -482,7 +462,7 @@ impl Session<'_> {
                             self.on_transport_state(&path, &state).await;
                         }
                         if let Some(v) = changed.get("Volume").and_then(v_u16) {
-                            self.app.set_volume(crate::audio::app::from_avrcp(v), true);
+                            self.app.set_volume(from_avrcp(v), true);
                         }
                     }
                     IF_DEVICE => {
@@ -493,25 +473,22 @@ impl Session<'_> {
                         }
                         match changed.get("Connected").and_then(v_bool) {
                             Some(true) => {
-                                self.connected_at.insert(addr_of(&path), std::time::Instant::now());
+                                self.quick_drops.connected(&addr_of(&path), std::time::Instant::now());
                                 self.on_device_connected(addr_of(&path)).await
                             }
                             Some(false) => {
                                 let addr = addr_of(&path);
                                 self.on_quick_drop(&addr).await;
-                                self.connected.retain(|a| a != &addr);
-                                let was_active =
-                                    self.app.status.lock().unwrap().active_device.as_deref() == Some(addr.as_str());
+                                self.connections.on_disconnected(&addr);
+                                let was_active = self.bluetooth.active().as_deref() == Some(addr.as_str());
                                 if was_active && self.app.output.current() != Source::Bluetooth {
-                                    self.app.update_status(|s| {
-                                        s.active_device = None;
-                                        s.track = Default::default();
-                                    });
+                                    self.bluetooth.set_active(None);
+                                    self.app.update_status(|s| s.track = Default::default());
                                 }
                             }
                             None => {}
                         }
-                        if ["Connected", "Paired", "Trusted", "Alias"].iter().any(|k| changed.contains_key(*k)) {
+                        if DEVICE_LIST_KEYS.iter().any(|k| changed.contains_key(*k)) {
                             self.refresh_devices().await;
                         }
                     }
@@ -529,12 +506,13 @@ impl Session<'_> {
                         self.app.update_status(|s| s.track = track);
                     }
                     IF_ADAPTER => {
-                        // Renamed here, by bluetooth-to-hdmi-cec or on the host.
+                        // Renamed here or on the host.
                         if let Some(alias) = changed.get("Alias").and_then(v_str) {
                             set_name(self.app, alias);
                         }
                         // Off while the pairing window opens: our own restart of the adapter.
-                        if changed.get("Powered").and_then(v_bool) == Some(false) && !self.app.pairing_open() {
+                        let pairing = self.bluetooth.pairing_open(now());
+                        if changed.get("Powered").and_then(v_bool) == Some(false) && !pairing {
                             self.app.set_problem(
                                 Problem::new(
                                     "adapter",
@@ -598,7 +576,7 @@ impl Session<'_> {
                     }
                 }
                 // Tell the phone our volume.
-                let vol = crate::audio::app::to_avrcp(self.app.volume());
+                let vol = to_avrcp(self.app.volume());
                 let _ = set_prop(&self.conn, &transport, IF_TRANSPORT, "Volume", Variant::U16(vol)).await;
             }
             EpEvent::ClearConfiguration { transport } => {
@@ -628,11 +606,9 @@ impl Session<'_> {
             "pending" | "active" if !running => {
                 // A device we just switched away from may not take the speaker straight back
                 // (phones that ignore AVRCP pause would otherwise ping-pong).
-                if let Some(t0) = self.switched_away.get(&addr) {
-                    if t0.elapsed() < SWITCH_GUARD {
-                        log::info!("{addr} wants to stream again right after a switch; ignored");
-                        return;
-                    }
+                if !self.connections.may_take_over(&addr, std::time::Instant::now()) {
+                    log::info!("{addr} wants to stream again right after a switch; ignored");
+                    return;
                 }
                 let method = if state == "pending" { "TryAcquire" } else { "Acquire" };
                 let reply = call(&self.conn, path, IF_TRANSPORT, method, &()).await;
@@ -655,15 +631,14 @@ impl Session<'_> {
                     match (p.source, p.device) {
                         (Source::Bluetooth, Some(old)) if old != addr => {
                             log::info!("switching from {old} to {addr}");
-                            self.switched_away.insert(old.clone(), std::time::Instant::now());
-                            self.switched_away.remove(&addr);
+                            self.connections.switched(&old, &addr, std::time::Instant::now());
                             self.preempt(&old).await;
                         }
                         (src, _) => log::info!("{addr} takes output from {src:?}"),
                     }
                 }
                 let _ = std::fs::write(self.app.data_dir.join("last_device"), &addr);
-                self.app.update_status(|s| s.active_device = Some(addr));
+                self.bluetooth.set_active(Some(addr));
                 let app = self.app.clone();
                 let fd: std::os::fd::OwnedFd = fd.into();
                 spawn_stream(app, fd, read_mtu as usize, lease);
@@ -699,20 +674,9 @@ impl Session<'_> {
 
     /// A paired device connected (for example, picked in a tablet's Bluetooth menu).
     async fn on_device_connected(&mut self, addr: String) {
-        self.connected.retain(|a| a != &addr);
-        self.connected.push(addr.clone());
-        let active = self.app.status.lock().unwrap().active_device.clone();
+        let active = self.bluetooth.active();
         let multipoint = self.app.cfg().bluetooth.multipoint;
-        // Single-device mode: the new device replaces the others.
-        // Multipoint: keep at most two; drop the oldest idle one.
-        let keep = if multipoint { MAX_CONNECTED } else { 1 };
-        while self.connected.len() > keep {
-            let Some(pos) =
-                self.connected.iter().position(|a| a != &addr && (!multipoint || Some(a) != active.as_ref()))
-            else {
-                break;
-            };
-            let old = self.connected.remove(pos);
+        for old in self.connections.on_connected(&addr, active.as_deref(), multipoint) {
             log::info!("{addr} connected; disconnecting {old}");
             if Some(&old) == active.as_ref() {
                 self.preempt(&old).await;
@@ -721,19 +685,19 @@ impl Session<'_> {
         }
     }
 
-    async fn on_cmd(&mut self, cmd: BtCmd) {
+    async fn on_cmd(&mut self, cmd: Command) {
         match cmd {
-            BtCmd::OpenPairing => self.open_pairing().await,
-            BtCmd::ClosePairing => self.close_pairing().await,
-            BtCmd::VolumeChanged(v) => {
-                let vol = crate::audio::app::to_avrcp(v);
+            Command::OpenPairing => self.open_pairing().await,
+            Command::ClosePairing => self.close_pairing().await,
+            Command::VolumeChanged(v) => {
+                let vol = to_avrcp(v);
                 for path in self.transports.keys() {
                     let _ = set_prop(&self.conn, path, IF_TRANSPORT, "Volume", Variant::U16(vol)).await;
                 }
             }
-            BtCmd::Connect(addr) => self.device_call(&addr, IF_DEVICE, "Connect"),
-            BtCmd::Disconnect(addr) => self.device_call(&addr, IF_DEVICE, "Disconnect"),
-            BtCmd::Remove(addr) => {
+            Command::Connect(addr) => self.device_call(&addr, IF_DEVICE, "Connect"),
+            Command::Disconnect(addr) => self.device_call(&addr, IF_DEVICE, "Disconnect"),
+            Command::Remove(addr) => {
                 let dev = ObjectPath::try_from(self.device_path(&addr)).map(|p| p.into_owned());
                 if let Ok(dev) = dev {
                     if let Err(e) = call(&self.conn, &self.adapter, IF_ADAPTER, "RemoveDevice", &(dev,)).await {
@@ -742,16 +706,15 @@ impl Session<'_> {
                 }
                 self.refresh_devices().await;
             }
-            BtCmd::Media(action) => {
-                let addr = self.app.status.lock().unwrap().active_device.clone();
-                if let Some(addr) = addr {
+            Command::Media(action) => {
+                if let Some(addr) = self.bluetooth.active() {
                     self.avrcp(&addr, &action).await;
                 }
             }
-            BtCmd::Rename(name) => {
+            Command::Rename(name) => {
                 let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Alias", Variant::from(name.as_str())).await;
             }
-            BtCmd::Preempted(addr) => {
+            Command::Preempted(addr) => {
                 // Home Assistant took the speaker. Pause the phone but keep it connected,
                 // so it can resume when Home Assistant is done.
                 self.avrcp(&addr, "pause").await;
@@ -768,7 +731,7 @@ impl Session<'_> {
                     let _ = call(&self.conn, &p, IF_TRANSPORT, "Release", &()).await;
                 }
             }
-            BtCmd::Resume(addr) => self.avrcp(&addr, "play").await,
+            Command::Resume(addr) => self.avrcp(&addr, "play").await,
         }
     }
 
@@ -818,16 +781,10 @@ impl Session<'_> {
     /// A paired phone that forgot us connects and drops at once, again and again: its new
     /// pairing never starts while we keep the old one. Twice in a pairing window: remove ours.
     async fn on_quick_drop(&mut self, addr: &str) {
-        let quick = self.connected_at.remove(addr).is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-        if !quick || !self.app.pairing_open() || !self.known.contains(addr) {
+        let pairing = self.bluetooth.pairing_open(now());
+        if !self.quick_drops.disconnected(addr, std::time::Instant::now(), pairing) || !self.known.contains(addr) {
             return;
         }
-        let drops = self.quick_drops.entry(addr.to_string()).or_default();
-        *drops += 1;
-        if *drops < 2 {
-            return;
-        }
-        self.quick_drops.remove(addr);
         log::info!("{addr} drops at once: it forgot this speaker; removing the old pairing so it can pair again");
         if let Ok(dev) = ObjectPath::try_from(self.device_path(addr)) {
             if let Err(e) = call(&self.conn, &self.adapter, IF_ADAPTER, "RemoveDevice", &(dev,)).await {
@@ -839,13 +796,13 @@ impl Session<'_> {
 
     async fn open_pairing(&mut self) {
         let secs = self.app.cfg().bluetooth.pairing_window_secs;
-        self.quick_drops.clear();
+        self.quick_drops.reset();
         // Some controllers (Realtek) stop taking new connections after a while, while they
         // still look fine. Switching the adapter off and on brings them back. Only when no
         // phone is connected, so nothing playing is cut.
-        if self.connected.is_empty() {
+        if self.connections.is_empty() {
             log::info!("pairing: restarting the Bluetooth adapter first");
-            self.app.pairing_until.store(crate::audio::app::now() + secs, Ordering::Relaxed);
+            self.bluetooth.set_pairing(PairingWindow::open(now(), secs));
             let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Powered", Variant::Bool(false)).await;
             tokio::time::sleep(Duration::from_secs(1)).await;
             if let Err(e) = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Powered", Variant::Bool(true)).await {
@@ -857,43 +814,32 @@ impl Session<'_> {
         let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "DiscoverableTimeout", Variant::U32(secs as u32)).await;
         let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Pairable", Variant::Bool(true)).await;
         let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Discoverable", Variant::Bool(true)).await;
-        self.app.pairing_until.store(crate::audio::app::now() + secs, Ordering::Relaxed);
+        self.bluetooth.set_pairing(PairingWindow::open(now(), secs));
         self.pairing_was_open = true;
         log::info!("pairing window open for {secs}s");
-        self.app.notify();
     }
 
     async fn close_pairing(&mut self) {
-        self.app.pairing_until.store(0, Ordering::Relaxed);
+        self.bluetooth.set_pairing(PairingWindow::closed());
         if self.pairing_was_open {
             let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Discoverable", Variant::Bool(false)).await;
             let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Pairable", Variant::Bool(false)).await;
             self.pairing_was_open = false;
             log::info!("pairing window closed");
         }
-        self.app.notify();
     }
 
     async fn on_tick(&mut self) {
-        let now = std::time::Instant::now();
+        let instant = std::time::Instant::now();
         let (due, waiting): (Vec<_>, Vec<_>) =
-            self.new_transports.drain(..).partition(|(_, t)| now.duration_since(*t) >= Duration::from_secs(3));
+            self.new_transports.drain(..).partition(|(_, t)| instant.duration_since(*t) >= Duration::from_secs(3));
         self.new_transports = waiting;
         for (path, _) in due {
             if self.transports.contains_key(&path) {
                 continue;
             }
             let addr = addr_of(&path);
-            let name = self
-                .app
-                .status
-                .lock()
-                .unwrap()
-                .devices
-                .iter()
-                .find(|d| d.address == addr)
-                .map(|d| d.name.clone())
-                .unwrap_or(addr);
+            let name = self.bluetooth.phone(&addr).map(|p| p.name).unwrap_or(addr);
             self.app.set_problem(crate::checks::other_sink(
                 "other_sink_stream",
                 &name,
@@ -901,8 +847,8 @@ impl Session<'_> {
             ));
         }
         if self.pairing_was_open {
-            if self.app.pairing_open() {
-                self.app.notify(); // countdown in the UI
+            if self.bluetooth.pairing_open(now()) {
+                self.bluetooth.notify(); // countdown in the UI
             } else {
                 self.close_pairing().await;
             }
@@ -938,6 +884,23 @@ pub fn raise_priority() {
         }
     };
     REPORTED.call_once(|| log::info!("audio thread priority: {got}"));
+}
+
+/// Device properties that change the list of paired phones.
+const DEVICE_LIST_KEYS: [&str; 5] = ["Connected", "Paired", "Trusted", "Alias", "UUIDs"];
+
+/// A paired device from its BlueZ properties.
+fn phone_of(d: &HashMap<String, OwnedVariant>) -> Phone {
+    let uuids = d.get("UUIDs").and_then(|v| <Vec<String>>::try_from(v.try_clone().ok()?).ok()).unwrap_or_default();
+    let class = d.get("Class").and_then(|v| u32::try_from(v.try_clone().ok()?).ok()).unwrap_or(0);
+    Phone {
+        address: d.get("Address").and_then(v_str).unwrap_or_default(),
+        name: d.get("Alias").and_then(v_str).unwrap_or_default(),
+        connected: d.get("Connected").and_then(v_bool).unwrap_or(false),
+        trusted: d.get("Trusted").and_then(v_bool).unwrap_or(false),
+        keyboard: uuids.iter().any(|u| u.starts_with(HID_UUID_PREFIX)),
+        is_phone: is_phone(&d.get("Icon").and_then(v_str).unwrap_or_default(), class),
+    }
 }
 
 // ---------------------------------------------------------------- D-Bus helpers

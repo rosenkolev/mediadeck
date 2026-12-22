@@ -2,7 +2,8 @@
 //! can play to the speaker. Events are not supported: SUBSCRIBE is rejected and
 //! controllers fall back to polling.
 
-use crate::audio::app::{App, BtCmd, NetworkPlayback, Source};
+use crate::application::bluetooth::Command;
+use crate::audio::app::{App, NetworkPlayback, Source};
 use crate::audio::player::{run_network, NetState};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -300,7 +301,7 @@ impl Dlna {
         if let Some(p) = prev {
             if p.source == Source::Bluetooth {
                 if let Some(dev) = p.device {
-                    let _ = self.app.bt_tx.send(BtCmd::Preempted(dev.clone()));
+                    self.app.bluetooth.send(Command::Preempted(dev.clone()));
                     if self.app.cfg().audio.resume_bluetooth {
                         *self.net.resume.lock().unwrap() = Some(dev);
                     }

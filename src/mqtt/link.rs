@@ -3,7 +3,8 @@
 //! only says what its devices can do and runs commands. TV remote keys and TV volume keys
 //! from a gateway control playback and the volume.
 
-use crate::audio::app::{App, BtCmd, Source};
+use crate::application::bluetooth::Command as PhoneCommand;
+use crate::audio::app::{App, Source};
 use crate::mqtt::peerlink::{Action, Command, Info, Reply, Role, Target};
 use rumqttc::{AsyncClient, QoS};
 use serde::{Deserialize, Serialize};
@@ -193,7 +194,7 @@ pub fn playback(app: &App) -> &'static str {
     if source != Source::Idle {
         return "playing";
     }
-    if st.track.status == "paused" && st.devices.iter().any(|d| d.connected) {
+    if st.track.status == "paused" && phone_connected(app) {
         "paused"
     } else {
         "idle"
@@ -201,7 +202,7 @@ pub fn playback(app: &App) -> &'static str {
 }
 
 fn phone_connected(app: &App) -> bool {
-    app.status.lock().unwrap().devices.iter().any(|d| d.connected)
+    app.bluetooth.phones().iter().any(|p| p.connected)
 }
 
 /// A command that waited this long (broker outage) is dropped by the gateway.
@@ -383,7 +384,7 @@ fn on_event(app: &App, gateway: &str, e: &crate::mqtt::peerlink::Event) {
         _ => return,
     };
     log::info!("TV remote {key}: {action}");
-    let _ = app.bt_tx.send(BtCmd::Media(action.into()));
+    app.bluetooth.send(PhoneCommand::Media(action.into()));
 }
 
 /// Watches playback and phones; runs the rules of every link on each change.

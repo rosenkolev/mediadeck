@@ -1,5 +1,5 @@
-//! Bluetooth through the host's BlueZ: phone audio (A2DP), pairing, phones, and phone keys.
-pub mod a2dp;
+//! Bluetooth through the host's BlueZ: the session (phone audio, pairing, phones), SBC and
+//! phone keys.
+pub mod bluez;
 pub mod keys;
-pub mod phones;
 pub mod sbc;

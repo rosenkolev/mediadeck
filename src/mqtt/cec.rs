@@ -248,12 +248,6 @@ fn on_publish(
             p.online = online;
         }
         app.notify();
-    } else if let Some(node) = topic.strip_suffix("/state").and_then(|b| peer_by_base(app, b)) {
-        let pairing = serde_json::from_slice::<Value>(payload).ok().and_then(|v| v.get("pairing")?.as_bool());
-        if let Some(p) = app.peers.lock().unwrap().get_mut(&node) {
-            p.pairing = pairing.unwrap_or(false);
-        }
-        app.notify();
     } else if retain && !payload.is_empty() && topic.ends_with("/config") {
         app.published.lock().unwrap().retained.insert(topic.to_string());
     }
@@ -269,7 +263,6 @@ fn on_peer_info(app: &App, client: &AsyncClient, node: &str, payload: &[u8]) {
         let client = client.clone();
         tokio::spawn(async move {
             let _ = client.unsubscribe(format!("{base}/availability")).await;
-            let _ = client.unsubscribe(format!("{base}/state")).await;
         });
     };
     if payload.is_empty() {
@@ -290,16 +283,13 @@ fn on_peer_info(app: &App, client: &AsyncClient, node: &str, payload: &[u8]) {
         let mut peers = app.peers.lock().unwrap();
         // A re-announcement keeps the known online state; the retained availability follows.
         let online = same_base && peers.get(node).is_some_and(|p| p.online);
-        let pairing = same_base && peers.get(node).is_some_and(|p| p.pairing);
-        peers.insert(node.into(), Peer { info: info.clone(), online, pairing });
+        peers.insert(node.into(), Peer { info: info.clone(), online });
     }
     if !same_base {
         unsubscribe(old_base);
-        // Its state too: bluetooth-to-speaker says there when its pairing window is open.
         let (client, base) = (client.clone(), info.base.clone());
         tokio::spawn(async move {
             let _ = client.subscribe(format!("{base}/availability"), QoS::AtLeastOnce).await;
-            let _ = client.subscribe(format!("{base}/state"), QoS::AtLeastOnce).await;
         });
     }
     app.notify();

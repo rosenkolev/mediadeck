@@ -1,3 +1,4 @@
+use crate::application::bluetooth::{Bluetooth, Command};
 use crate::application::settings::SettingsService;
 use crate::checks::{Level, Problem};
 use crate::domain::settings::{Output, Settings};
@@ -6,35 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, watch};
-
-/// Commands for the Bluetooth task.
-#[derive(Debug)]
-pub enum BtCmd {
-    OpenPairing,
-    ClosePairing,
-    /// Master volume changed (0..100) by UI / MQTT / DLNA; sync to phone.
-    VolumeChanged(u8),
-    Connect(String),
-    Disconnect(String),
-    Remove(String),
-    /// play | pause | next | previous on the active phone.
-    Media(String),
-    /// Bluetooth name changed.
-    Rename(String),
-    /// Network playback took the output from this device.
-    Preempted(String),
-    /// Network playback ended; resume this device.
-    Resume(String),
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct DeviceInfo {
-    pub address: String,
-    pub name: String,
-    pub connected: bool,
-    pub trusted: bool,
-}
+use tokio::sync::watch;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Track {
@@ -54,12 +27,6 @@ pub struct Stream {
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Status {
-    pub bluez_ok: bool,
-    pub adapter_ok: bool,
-    pub adapter_address: String,
-    pub devices: Vec<DeviceInfo>,
-    /// Address of the phone that streams now.
-    pub active_device: Option<String>,
     pub track: Track,
     pub stream: Option<Stream>,
     /// DLNA / Home Assistant playback.
@@ -104,10 +71,8 @@ pub struct App {
     pub settings: Arc<SettingsService>,
     pub status: Mutex<Status>,
     pub volume: AtomicU8,
-    /// Unix seconds when the pairing window closes (0 = closed).
-    pub pairing_until: AtomicU64,
     pub stats: Stats,
-    pub bt_tx: mpsc::UnboundedSender<BtCmd>,
+    pub bluetooth: Arc<Bluetooth>,
     pub changed: watch::Sender<u64>,
     pub output: crate::audio::player::OutputArbiter,
     /// Bumped when the output list changes; running streams reopen their outputs.
@@ -133,35 +98,24 @@ pub struct App {
     pub mqtt_broker: Mutex<Option<String>>,
 }
 
-/// Main volume 0..100 to the AVRCP absolute volume 0..127, and back. Rounded so that
-/// a round trip returns the same value (no flapping between the phone and the speaker).
-pub fn to_avrcp(v: u8) -> u16 {
-    ((v.min(100) as u32 * 127 + 50) / 100) as u16
-}
-
-pub fn from_avrcp(v: u16) -> u8 {
-    ((v.min(127) as u32 * 100 + 63) / 127) as u8
-}
-
 impl App {
     pub fn new(
         data_dir: PathBuf,
         settings: Arc<SettingsService>,
+        bluetooth: Arc<Bluetooth>,
         privilege: crate::privilege::Privilege,
-    ) -> (Arc<App>, mpsc::UnboundedReceiver<BtCmd>) {
-        let (bt_tx, bt_rx) = mpsc::unbounded_channel();
+    ) -> Arc<App> {
         let (changed, _) = watch::channel(0);
         let uid = load_uid(&data_dir);
         let links = Mutex::new(crate::mqtt::link::load_links(&data_dir));
-        let app = Arc::new(App {
+        Arc::new(App {
             data_dir,
             uid,
             volume: AtomicU8::new(settings.get().audio.volume),
             settings,
             status: Mutex::new(Status::default()),
-            pairing_until: AtomicU64::new(0),
             stats: Stats::default(),
-            bt_tx,
+            bluetooth,
             changed,
             output: crate::audio::player::OutputArbiter::default(),
             outputs_gen: AtomicU64::new(0),
@@ -175,8 +129,7 @@ impl App {
             links,
             mqtt: Mutex::new(None),
             mqtt_broker: Mutex::new(None),
-        });
-        (app, bt_rx)
+        })
     }
 
     /// A stream ended: keep its outputs open, playing silence, so the next stream (the
@@ -295,14 +248,6 @@ impl App {
         self.notify();
     }
 
-    pub fn pairing_secs_left(&self) -> u64 {
-        self.pairing_until.load(Ordering::Relaxed).saturating_sub(now())
-    }
-
-    pub fn pairing_open(&self) -> bool {
-        self.pairing_secs_left() > 0
-    }
-
     pub fn volume(&self) -> u8 {
         self.volume.load(Ordering::Relaxed)
     }
@@ -315,7 +260,7 @@ impl App {
             return;
         }
         if !from_bt {
-            let _ = self.bt_tx.send(BtCmd::VolumeChanged(v));
+            self.bluetooth.send(Command::VolumeChanged(v));
         }
         self.settings.update(|s| s.audio.volume = v);
         self.notify();
@@ -397,11 +342,11 @@ impl App {
             "playback": crate::mqtt::link::playback(self),
             "volume": self.volume(),
             "source": self.output.current(),
-            "pairing_secs_left": self.pairing_secs_left(),
+            "pairing_secs_left": self.bluetooth.pairing_secs_left(now()),
             "outputs": cfg.audio.outputs.iter().map(|o| serde_json::json!({
                 "device": o.device, "name": o.name, "enabled": o.enabled, "volume": o.volume,
             })).collect::<Vec<_>>(),
-            "status": status,
+            "status": status_json(&status, &self.bluetooth),
             "problems": self.problems(),
             "mqtt": { "enabled": cfg.mqtt.enabled, "broker": self.mqtt_broker.lock().unwrap().clone() },
             "password": !cfg.web.password.is_empty(),
@@ -412,6 +357,23 @@ impl App {
             },
         })
     }
+}
+
+/// The status as the audio page reads it: the sound and the phones.
+fn status_json(status: &Status, bluetooth: &Bluetooth) -> serde_json::Value {
+    let adapter = bluetooth.adapter();
+    let devices: Vec<_> = bluetooth
+        .phones()
+        .into_iter()
+        .map(|p| serde_json::json!({ "address": p.address, "name": p.name, "connected": p.connected, "trusted": p.trusted }))
+        .collect();
+    let mut json = serde_json::to_value(status).unwrap_or_default();
+    json["bluez_ok"] = adapter.bluez.into();
+    json["adapter_ok"] = adapter.ready.into();
+    json["adapter_address"] = adapter.address.into();
+    json["devices"] = devices.into();
+    json["active_device"] = bluetooth.active().into();
+    json
 }
 
 /// The uid file exists but could not be read: the id changes on every start.
@@ -443,18 +405,4 @@ fn load_uid(data_dir: &std::path::Path) -> String {
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn avrcp_volume_round_trip() {
-        for v in 0..=100u8 {
-            assert_eq!(from_avrcp(to_avrcp(v)), v, "volume {v}");
-        }
-        assert_eq!(to_avrcp(100), 127);
-        assert_eq!(from_avrcp(127), 100);
-    }
 }

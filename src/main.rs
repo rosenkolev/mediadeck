@@ -49,7 +49,9 @@ fn main() {
     let privilege = privilege::drop_root(&data_dir, web_port, &paths);
 
     let settings = application::settings::SettingsService::open(Box::new(settings_file), overrides);
-    let (app, bt_rx) = audio::app::App::new(audio_dir, settings.clone(), privilege.clone());
+    let (bluetooth, bt_rx) = application::bluetooth::Bluetooth::new();
+    let bluetooth = std::sync::Arc::new(bluetooth);
+    let app = audio::app::App::new(audio_dir, settings.clone(), bluetooth.clone(), privilege.clone());
     app.restore_default_volumes();
     audio::hdmi::sync(&app);
 
@@ -70,7 +72,9 @@ fn main() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(async move {
         tokio::spawn(settings.clone().run_saver());
-        tokio::spawn(bluetooth::a2dp::run(app.clone(), bt_rx));
+        tokio::spawn(bluetooth::bluez::run(app.clone(), bluetooth.clone(), bt_rx));
+        let audio = app.clone();
+        tokio::spawn(on_change(bluetooth.watch(), move || audio.notify()));
         tokio::spawn(web::audio::run(app.clone()));
         tokio::spawn(mqtt::audio::run(app.clone()));
         tokio::spawn(mqtt::link::run(app.clone()));
@@ -103,11 +107,12 @@ fn main() {
         }
         // Phone keys go to the first running HDMI port.
         if let Some(main) = gateways.first().cloned() {
-            tokio::spawn(bluetooth::keys::run(main.clone()));
-            tokio::spawn(bluetooth::phones::run(main.clone()));
-            tokio::spawn(bluetooth::phones::watch_phones(main.clone()));
-            tokio::spawn(bluetooth::phones::share_host_id(gateways.clone()));
-            tokio::spawn(web::cec::run(gateways.clone(), main));
+            tokio::spawn(bluetooth::keys::run(main.clone(), bluetooth.clone()));
+            tokio::spawn(cec::gateway::report_phones(main.clone(), bluetooth.subscribe()));
+            let ports = gateways.clone();
+            tokio::spawn(on_change(bluetooth.watch(), move || ports.iter().for_each(|gw| gw.notify())));
+            tokio::spawn(share_host_id(gateways.clone()));
+            tokio::spawn(web::cec::run(gateways.clone(), main, bluetooth.clone()));
         }
 
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
@@ -125,6 +130,28 @@ fn main() {
             gw.flush();
         }
     });
+}
+
+/// Run `notify` on every change `changes` reports.
+async fn on_change(mut changes: tokio::sync::watch::Receiver<u64>, notify: impl Fn()) {
+    while changes.changed().await.is_ok() {
+        notify();
+    }
+}
+
+/// Tell every port the host's machine id, for the peers it announces itself to.
+async fn share_host_id(gateways: Vec<std::sync::Arc<cec::gateway::App>>) {
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+    loop {
+        if let Some(id) = infrastructure::host::machine_id().await {
+            for gw in &gateways {
+                *gw.host_id.lock().unwrap() = id.clone();
+                gw.notify();
+            }
+            return;
+        }
+        tokio::time::sleep(RETRY).await;
+    }
 }
 
 /// The HDMI-CEC adapters, with unique port keys. None: the CEC part stays off.

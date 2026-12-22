@@ -156,8 +156,8 @@ decoder interface (MPP), which upstream GStreamer does not use: video is then so
 One crate in layers (`domain`, `application`, `infrastructure`, adapters), plus the parts not
 split yet: `src/audio`, `bluetooth`, `dlna`, `cec`, `mqtt`, `web`. Settings are one file,
 `/data/settings.json`; values from the environment win and are never saved. The audio part and the
-HDMI-CEC part still have their own web page (8780, 8781) and MQTT client. The audio part pairs
-phones; the HDMI-CEC part only watches them. Without a CEC adapter at start, TV control stays off.
+HDMI-CEC part still have their own web page (8780, 8781) and MQTT client. One BlueZ session pairs
+and lists phones for both, through the `Bluetooth` handle. Without a CEC adapter at start, TV control stays off.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with
 one handle and black-box tests, and hardware behind real and fake adapters.

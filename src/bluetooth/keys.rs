@@ -1,6 +1,7 @@
 //! Phone keys: a phone acting as a Bluetooth keyboard or remote appears as an input device
 //! through the host's BlueZ; its keys become CEC remote keys (design 8.3).
 
+use crate::application::bluetooth::Bluetooth;
 use crate::cec::gateway::{App, Level, Problem};
 use crate::mqtt::peerlink::{Action, Command, Key, Target, Volume};
 use evdev::{AttributeSetRef, BusType, EventSummary, KeyCode};
@@ -9,15 +10,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Bluetooth addresses (lower case) of paired phones.
+fn paired_phones(bluetooth: &Bluetooth) -> HashSet<String> {
+    bluetooth.phones().into_iter().filter(|p| p.is_phone).map(|p| p.address.to_lowercase()).collect()
+}
+
 /// How long an input device that is not a paired phone is left alone.
 const RECHECK: Duration = Duration::from_secs(60);
 
-pub async fn run(app: Arc<App>) {
+pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>) {
     while !app.cfg().keys.enabled {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     if std::fs::read_dir("/dev/input").is_err() {
-        let problem = if std::env::var("SUPERVISOR_TOKEN").is_ok() {
+        let problem = if crate::infrastructure::environment::home_assistant() {
             Problem::new("hid", Level::Info, "Phone keys are off", "Home Assistant apps get no input devices.")
         } else {
             Problem::new("hid", Level::Info, "Phone keys are off", "/dev/input is not available in the container.")
@@ -40,9 +46,7 @@ pub async fn run(app: Arc<App>) {
                 !open.lock().unwrap().contains(path) && !rejected.contains_key(path) && has_remote_keys(d)
             })
             .collect();
-        // Ask BlueZ only when there is something new to decide.
-        let phones =
-            if candidates.is_empty() { HashSet::new() } else { crate::bluetooth::phones::paired_phones().await };
+        let phones = paired_phones(&bluetooth);
         for (path, mut device) in candidates {
             if !wanted(&app, &device, &phones) {
                 rejected.insert(path, Instant::now());

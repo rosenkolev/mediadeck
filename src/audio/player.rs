@@ -1,6 +1,7 @@
 //! Audio playback: one owner of the output at a time ("last source wins").
 
-use crate::audio::app::{App, BtCmd, Source, Stream};
+use crate::application::bluetooth::Command;
+use crate::audio::app::{App, Source, Stream};
 use crate::audio::group::OutputGroup;
 use crate::bluetooth::sbc;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -262,7 +263,7 @@ pub fn run_network(app: Arc<App>, uri: String, net: Arc<NetState>, lease: Lease)
     match app.output.current() {
         Source::Idle => {
             if let Some(dev) = net.resume.lock().unwrap().take() {
-                let _ = app.bt_tx.send(BtCmd::Resume(dev));
+                app.bluetooth.send(Command::Resume(dev));
             }
         }
         Source::Bluetooth => {
