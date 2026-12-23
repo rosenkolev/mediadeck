@@ -172,6 +172,10 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   plays through the same `PhoneAudio` port; a playing phone sends a real SBC tone over RTP. The
   whole-app tests use it: pairing, a phone that plays, the phone that plays last wins, and the
   page's pause.
+- **Sound cards behind one seam** (`audio/cards.rs`, `SoundCards`): ALSA on the board, and
+  `FakeCards` in tests (`audio/fake_cards.rs`). A fake card plays in real time and keeps how
+  loud the last 100 ms were, so the tests hear the phone, the volume and a group on two cards. A
+  fake card can be held by "another program" to test the busy-card check.
 - **Audio groups, without the page yet.** The rules are in `domain/players.rs`. Each player has its own
   sound owner, status and open outputs (`audio/players.rs`), and its own DLNA renderer. The main volume
   of older settings files becomes a group of the outputs that were on. Phones, the TV link and the old
@@ -198,7 +202,7 @@ Still open:
 
 - **`audio` and `cec` still share large state structs.** They split into handles with the audio
   groups (phase 1), when the sound part gets its new shape anyway.
-- **Fake ALSA and CEC adapters** for whole-app tests with sound cards and a TV.
+- **Fake CEC adapter** for whole-app tests with a TV and receiver.
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with

@@ -367,7 +367,7 @@ pub fn sync(app: &App) {
     let known = load_learned(app);
     let outputs: Vec<OutputCfg> = app.cfg().audio.outputs.clone();
     for o in outputs {
-        if known.contains_key(&o.device) || (o.enabled && crate::audio::output::HdmiLink::open(&o.device).is_some()) {
+        if known.contains_key(&o.device) || (o.enabled && app.cards.hdmi_link(&o.device).is_some()) {
             apply(app, &o.device);
         }
     }

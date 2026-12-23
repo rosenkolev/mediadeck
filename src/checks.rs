@@ -395,10 +395,7 @@ fn check_data_dir(app: &App) {
 }
 
 fn check_sound(app: &App, full: bool) {
-    let has_pcm = std::fs::read_dir("/dev/snd")
-        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().ends_with('p')))
-        .unwrap_or(false);
-    if !has_pcm {
+    if !app.cards.has_playback() {
         app.set_problem(
             Problem::new(
                 "sound",
@@ -431,13 +428,12 @@ fn check_sound(app: &App, full: bool) {
         if !full && !known.contains(&id) {
             continue;
         }
-        let res = alsa::pcm::PCM::new(&o.device, alsa::Direction::Playback, true);
-        let errno = match res {
-            Ok(_) => {
+        let errno = match app.cards.probe(&o.device) {
+            Ok(()) => {
                 app.clear_problem(&id);
                 continue;
             }
-            Err(e) => e.errno(),
+            Err(errno) => errno,
         };
         let p = match errno {
             libc::EBUSY => Problem::new(

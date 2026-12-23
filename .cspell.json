@@ -78,6 +78,7 @@
     "EACCES",
     "EBUSY",
     "EDID",
+    "ENOENT",
     "EPERM",
     "esphome",
     "euid",

@@ -544,7 +544,8 @@ mod tests {
         let settings = crate::application::settings::in_memory(Default::default());
         let bluetooth = Arc::new(crate::application::bluetooth::Bluetooth::new().0);
         let privilege = crate::privilege::Privilege::Started { uid: 1000 };
-        let app = App::new(dir, settings, bluetooth, privilege);
+        let cards = Arc::new(crate::audio::fake_cards::FakeCards::new(&[]));
+        let app = App::new(dir, settings, bluetooth, privilege, cards);
         *app.links.lock().unwrap() = vec![link];
         let ports = Arc::new(FakePorts { devices, commands: Mutex::default() });
         let _ = app.tv.set(ports.clone());

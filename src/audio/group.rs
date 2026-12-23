@@ -14,7 +14,8 @@
 //! - Audio fades in after silence, and fades out when a source is cut off.
 
 use crate::audio::app::{App, OutputStatus};
-use crate::audio::output::{to_s32, volume_db, HdmiLink, HwVolume, Output, MIN_DB};
+use crate::audio::cards::{Link, Pcm};
+use crate::audio::output::{to_s32, volume_db, MIN_DB};
 use crate::audio::players::Player;
 use crate::checks::{Level, Problem};
 use crate::domain::settings::Output as OutputCfg;
@@ -270,7 +271,7 @@ const HDMI_CHECK: Duration = Duration::from_secs(2);
 /// Watches the HDMI link of a playing output and tells the user when the TV or receiver
 /// dropped it: the audio then goes nowhere, and only the receiver can bring it back.
 struct HdmiWatch {
-    link: Option<HdmiLink>,
+    link: Option<Box<dyn Link>>,
     device: String,
     keep_on: bool,
     problem_id: String,
@@ -283,7 +284,7 @@ struct HdmiWatch {
 
 impl HdmiWatch {
     fn new(app: &App, cfg: &OutputCfg) -> HdmiWatch {
-        let link = HdmiLink::open(&cfg.device);
+        let link = app.cards.hdmi_link(&cfg.device);
         let keep_on = app.cfg().audio.keep_hdmi_on;
         if link.is_some() && keep_on {
             crate::audio::hdmi::apply(app, &cfg.device);
@@ -398,7 +399,7 @@ fn writer(
     let fade_in_frames = (rate as usize * FADE_IN_MS / 1000).max(1);
     let fade_out_frames = (rate as usize * FADE_OUT_MS / 1000).max(1);
     let silence = vec![0i32; period * ch];
-    let mut out: Option<Output> = None;
+    let mut out: Option<Box<dyn Pcm>> = None;
     let mut retry_at = Instant::now();
     let mut chunk: Vec<i16> = Vec::with_capacity(period * ch + ch);
     let mut avg_queue: f64 = target as f64;
@@ -417,7 +418,7 @@ fn writer(
     let hw = if cfg.mixer.is_empty() {
         None
     } else {
-        match HwVolume::open(&cfg.device, &cfg.mixer) {
+        match app.cards.hardware_volume(&cfg.device, &cfg.mixer) {
             Ok(h) => {
                 log::info!("output {}: hardware volume via \"{}\"", cfg.device, h.control());
                 Some(h)
@@ -495,7 +496,7 @@ fn writer(
             drop(buf);
             ring.cv.notify_all();
             if Instant::now() >= retry_at {
-                match Output::open(&cfg.device, rate, channels, latency_ms) {
+                match app.cards.open(&cfg.device, rate, channels, latency_ms) {
                     Ok(o) => {
                         log::info!("output {} open: {rate} Hz, {channels} ch", cfg.device);
                         // Delay line: silence ahead of the audio.

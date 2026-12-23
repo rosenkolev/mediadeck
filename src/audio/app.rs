@@ -76,6 +76,8 @@ pub struct App {
     pub hdmi_learned: Mutex<Option<std::collections::HashMap<String, crate::audio::hdmi::Learned>>>,
     /// The broker ("host:port") while connected.
     pub mqtt_broker: Mutex<Option<String>>,
+    /// The sound cards: ALSA, or fakes in tests.
+    pub cards: Arc<dyn crate::audio::cards::SoundCards>,
 }
 
 impl App {
@@ -84,12 +86,14 @@ impl App {
         settings: Arc<SettingsService>,
         bluetooth: Arc<Bluetooth>,
         privilege: crate::privilege::Privilege,
+        cards: Arc<dyn crate::audio::cards::SoundCards>,
     ) -> Arc<App> {
         let (changed, _) = watch::channel(0);
         let uid = load_uid(&data_dir);
         let links = Mutex::new(crate::audio::tv_link::load_links(&data_dir));
         Arc::new(App {
             data_dir,
+            cards,
             uid,
             settings,
             track: Mutex::new(Track::default()),

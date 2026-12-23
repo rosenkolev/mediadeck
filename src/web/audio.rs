@@ -44,9 +44,9 @@ async fn state(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     Json(app.snapshot())
 }
 
-async fn outputs() -> Response {
+async fn outputs(State(app): State<Arc<App>>) -> Response {
     // Opens every sound card's mixer: blocking work, kept off the async thread.
-    match tokio::task::spawn_blocking(crate::audio::output::list_devices).await {
+    match tokio::task::spawn_blocking(move || app.cards.list()).await {
         Ok(list) => Json(list).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }

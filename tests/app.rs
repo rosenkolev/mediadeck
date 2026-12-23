@@ -1,7 +1,7 @@
 //! MediaDeck as a whole: the real program, in this process, used through its web page API.
-//! Phones are fake (`FakePhones`); sound cards and HDMI-CEC are missing, as on a board without them.
+//! Phones and sound cards are fake (`FakePhones`, `FakeCards`); HDMI-CEC is missing.
 
-use mediadeck::{Bluez, FakeBluez, FakePhones, Overrides, Privilege, Start};
+use mediadeck::{Bluez, FakeBluez, FakeCards, FakePhones, Overrides, Privilege, Sound, Start};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -10,6 +10,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const PIXEL: &str = "A4:C3:F0:11:22:33";
 const GALAXY: &str = "5C:CB:99:44:55:66";
+/// The fake cards: the system default, a jack and a USB card.
+const DEFAULT_CARD: &str = "default";
+const JACK: &str = "plughw:CARD=Jack,DEV=0";
+const USB: &str = "plughw:CARD=USB,DEV=0";
+/// A tone that plays is at least this loud on a card (RMS, 0..1).
+const AUDIBLE: f64 = 0.01;
 const NO_CONTENT: u16 = 204;
 /// A user id that is not root.
 const TEST_UID: u32 = 1000;
@@ -21,6 +27,7 @@ struct Deck {
     port: u16,
     data: PathBuf,
     phones: FakePhones,
+    cards: FakeCards,
 }
 
 impl Deck {
@@ -38,12 +45,14 @@ impl Deck {
     fn start_in(data: PathBuf, overrides: Overrides, (phones, bluez): (FakePhones, FakeBluez)) -> Deck {
         let port = free_port();
         let overrides = Overrides { web_port: Some(port), mqtt_enabled: Some(false), ..overrides };
+        let cards = FakeCards::new(&[(DEFAULT_CARD, "System default"), (JACK, "Jack"), (USB, "USB")]);
         let start = Start {
             data_dir: data.clone(),
             overrides,
             privilege: Privilege::Started { uid: TEST_UID },
             cec_adapters: Vec::new(),
             bluez: Bluez::Fake(bluez),
+            sound: Sound::Fake(cards.clone()),
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
@@ -52,7 +61,7 @@ impl Deck {
                 let _ = stopped.await;
             }));
         });
-        let deck = Deck { stop: Some(stop), thread: Some(thread), port, data, phones };
+        let deck = Deck { stop: Some(stop), thread: Some(thread), port, data, phones, cards };
         deck.wait_until_up();
         deck
     }
@@ -93,6 +102,23 @@ impl Deck {
         self.state_when("pairing opens", |s| s["pairing_secs_left"].as_u64() > Some(0));
         self.phones.pair(address, name);
         self.state_when("the phone shows up", |s| phone(s, address).is_some_and(|p| p["connected"] == true));
+    }
+
+    /// Wait until `ready` holds for the cards; fails after a while.
+    fn cards_when(&self, what: &str, ready: impl Fn(&FakeCards) -> bool) {
+        let started = Instant::now();
+        while !ready(&self.cards) {
+            assert!(started.elapsed() < SETTLE_TIMEOUT, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Turn on these cards as outputs.
+    fn outputs(&self, devices: &[&str]) {
+        let mut page = self.json("/api/config");
+        let output = |device: &&str| serde_json::json!({ "device": device, "name": device, "enabled": true });
+        page["outputs"] = devices.iter().map(output).collect();
+        assert_eq!(self.put_json("/api/config", page).0, 200);
     }
 
     fn json(&self, path: &str) -> serde_json::Value {
@@ -316,4 +342,65 @@ fn the_page_pauses_the_phone() {
     assert_eq!(status(deck.page_call("POST", "/api/media/pause").call()), NO_CONTENT);
     deck.state_when("the stream stops", |s| s["source"] == "idle");
     assert!(deck.phones.asked().contains(&format!("{PIXEL} pause")));
+}
+
+#[test]
+fn a_phone_is_heard_on_the_card() {
+    let deck = Deck::start("heard", Overrides::default());
+    deck.pair(PIXEL, "Pixel 9");
+    deck.phones.play(PIXEL);
+    deck.cards_when("the tone plays on the default card", |c| c.level(DEFAULT_CARD) > AUDIBLE);
+    let state = deck.state_when("the output plays", |s| s["players"][0]["output_states"][0]["state"] == "playing");
+    assert_eq!(state["players"][0]["output_states"][0]["device"], DEFAULT_CARD);
+    deck.phones.pause(PIXEL);
+    deck.cards_when("silence after the pause", |c| c.level(DEFAULT_CARD) < AUDIBLE);
+}
+
+#[test]
+fn the_volume_changes_what_the_card_plays() {
+    let deck = Deck::start("volume", Overrides::default());
+    deck.pair(PIXEL, "Pixel 9");
+    deck.phones.play(PIXEL);
+    let set = |volume: u8| {
+        let body = serde_json::json!({ "volume": volume });
+        assert_eq!(deck.send_json("POST", "/api/players/default/volume", body).0, NO_CONTENT);
+    };
+    set(100);
+    deck.cards_when("loud", |c| c.level(DEFAULT_CARD) > AUDIBLE);
+    std::thread::sleep(Duration::from_millis(300)); // the last 100 ms are all at this volume
+    let loud = deck.cards.level(DEFAULT_CARD);
+    set(30);
+    deck.cards_when("quieter", |c| c.level(DEFAULT_CARD) < loud / 2.0);
+    assert!(deck.cards.level(DEFAULT_CARD) > 0.0, "quieter, not silent");
+}
+
+#[test]
+fn a_group_plays_the_same_on_its_cards() {
+    let deck = Deck::start("group-plays", Overrides::default());
+    deck.outputs(&[JACK, USB]);
+    let group = serde_json::json!({ "name": "Speakers", "default_volume": 60, "outputs": [JACK, USB] });
+    assert_eq!(deck.send_json("POST", "/api/groups", group).0, 200);
+    deck.state_when("phones play on the group", |s| s["phones_play_on"] == "g1");
+    deck.pair(PIXEL, "Pixel 9");
+    deck.phones.play(PIXEL);
+    deck.cards_when("both cards play", |c| c.level(JACK) > AUDIBLE && c.level(USB) > AUDIBLE);
+    assert!(!deck.cards.is_open(DEFAULT_CARD), "the default card is not an output");
+}
+
+#[test]
+fn a_card_another_program_holds_is_reported() {
+    let deck = Deck::start("held", Overrides::default());
+    deck.outputs(&[JACK]);
+    deck.cards.hold(JACK, true);
+    assert_eq!(status(deck.page_call("POST", "/api/checks").call()), NO_CONTENT);
+    let state = deck.state_when("the problem shows", |s| {
+        s["problems"].as_array().is_some_and(|l| l.iter().any(|p| p["id"] == format!("output:{JACK}")))
+    });
+    let problem = state["problems"].as_array().unwrap().iter().find(|p| p["id"] == format!("output:{JACK}")).unwrap();
+    assert!(problem["title"].as_str().unwrap().contains("used by another program"), "{problem}");
+    deck.cards.hold(JACK, false);
+    assert_eq!(status(deck.page_call("POST", "/api/checks").call()), NO_CONTENT);
+    deck.state_when("the problem goes", |s| {
+        !s["problems"].as_array().is_some_and(|l| l.iter().any(|p| p["id"] == format!("output:{JACK}")))
+    });
 }

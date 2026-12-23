@@ -24,6 +24,7 @@ mod net;
 mod privilege;
 mod web;
 
+pub use audio::fake_cards::FakeCards;
 pub use bluetooth::fake_bluez::{FakeBluez, FakePhones};
 pub use cec::sys::Found as CecAdapter;
 pub use domain::settings::Overrides;
@@ -38,6 +39,15 @@ pub struct Start {
     pub privilege: Privilege,
     pub cec_adapters: Vec<CecAdapter>,
     pub bluez: Bluez,
+    pub sound: Sound,
+}
+
+/// The sound cards MediaDeck plays on.
+pub enum Sound {
+    /// The board's cards, through ALSA.
+    Alsa,
+    /// Fake cards, for tests.
+    Fake(FakeCards),
 }
 
 /// The Bluetooth stack MediaDeck talks to.
@@ -58,12 +68,12 @@ pub fn board(data_dir: PathBuf) -> Start {
     let peeked = infrastructure::settings_file::SettingsFile::new(&data_dir).peek();
     let web_port = overrides.web_port.or(peeked.map(|s| s.web.port)).unwrap_or(8780);
     let privilege = privilege::drop_root(&data_dir, web_port, &paths);
-    Start { data_dir, overrides, privilege, cec_adapters, bluez: Bluez::System }
+    Start { data_dir, overrides, privilege, cec_adapters, bluez: Bluez::System, sound: Sound::Alsa }
 }
 
 /// Run until `stop` completes, then save and stop. Needs a tokio runtime with time and I/O.
 pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
-    let Start { data_dir, overrides, privilege, cec_adapters: adapters, bluez } = start;
+    let Start { data_dir, overrides, privilege, cec_adapters: adapters, bluez, sound } = start;
     // Each part keeps its own data folder.
     let (audio_dir, cec_dir) = (data_dir.join("audio"), data_dir.join("cec"));
     for dir in [&audio_dir, &cec_dir] {
@@ -76,7 +86,11 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     let settings = application::settings::SettingsService::open(Box::new(settings_file), overrides);
     let (bluetooth, bt_rx) = application::bluetooth::Bluetooth::new();
     let bluetooth = std::sync::Arc::new(bluetooth);
-    let app = audio::app::App::new(audio_dir, settings.clone(), bluetooth.clone(), privilege.clone());
+    let cards: std::sync::Arc<dyn audio::cards::SoundCards> = match sound {
+        Sound::Alsa => std::sync::Arc::new(audio::cards::Alsa),
+        Sound::Fake(fake) => std::sync::Arc::new(fake),
+    };
+    let app = audio::app::App::new(audio_dir, settings.clone(), bluetooth.clone(), privilege.clone(), cards);
     app.restore_default_volumes();
     audio::hdmi::sync(&app);
 
