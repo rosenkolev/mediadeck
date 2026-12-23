@@ -175,6 +175,10 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   as before) and Stop. Home shows the TV and receiver of a player's HDMI port once an output has
   played there: the port is matched by the HDMI address the output learned from the receiver or TV.
   An HDMI port that no output is matched to has a panel of its own in Outputs.
+- **The TV and receiver of each player.** An HDMI port belongs to the player with an output on it,
+  else to the player that phones play on (see the [glossary](../GLOSSARY.md)). The port's TV volume
+  keys and the volume the TV shows are that player's, and its rules ("turn the receiver on when
+  playback starts") follow that player's playback. TV remote keys still reach only a phone.
 
 Still open:
 
@@ -186,8 +190,6 @@ Still open:
   groups (phase 1), when the sound part gets its new shape anyway.
 - **Fake BlueZ, ALSA and CEC adapters** for whole-app tests with phones and a TV.
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
-- **The TV and receiver of each player.** TV volume keys and the TV rules still act on the player
-  that phones play on, not on the player of that HDMI port.
 - **A removed player's renderer** is not announced as gone over SSDP; controllers forget it
   after 30 minutes.
 

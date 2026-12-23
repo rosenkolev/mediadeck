@@ -1,23 +1,42 @@
 //! The link between the sound and the TV: the sound owns its rules ("when playback starts,
 //! turn the receiver on"); each HDMI port says what its devices can do and runs commands.
-//! TV remote keys and TV volume keys from a port control playback and the volume. All in
-//! this program: the ports are reached through `TvPorts`.
+//! TV remote keys and TV volume keys from a port control playback and the volume. Each port
+//! belongs to a player (`players::port_player`): its rules follow that player's playback, and
+//! its keys and volume act on that player. All in this program: the ports are reached through
+//! `TvPorts`.
 
 use crate::application::bluetooth::Command as PhoneCommand;
 use crate::audio::app::{App, Source};
+use crate::audio::players::Player;
+use crate::domain::players;
 use crate::mqtt::peerlink::{Action, Command, Devices, Event, Info, Reply, State, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Increases on every playback change: a delayed command fires only if nothing changed.
-static PLAYBACK_CHANGES: AtomicU64 = AtomicU64::new(0);
-/// Volume before the TV mute key, restored by the next press (0: not muted).
-static VOLUME_BEFORE_MUTE: AtomicU8 = AtomicU8::new(0);
+/// Playback changes by player: a delayed command fires only if its player's playback did not
+/// change meanwhile.
+static PLAYBACK_CHANGES: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
+/// Volume by player before the TV mute key, restored by the next press.
+static VOLUME_BEFORE_MUTE: std::sync::Mutex<BTreeMap<String, u8>> = std::sync::Mutex::new(BTreeMap::new());
+/// TV volume keys change the volume by this much.
+const VOLUME_STEP: u8 = 5;
+const MAX_VOLUME: u8 = 100;
+
+fn playback_changes(player: &str) -> u64 {
+    PLAYBACK_CHANGES.lock().unwrap().get(player).copied().unwrap_or_default()
+}
+
+/// The player a port belongs to: the one with an output on that HDMI port, else the one phones
+/// play on.
+fn port_player(app: &App, node: &str) -> Option<String> {
+    let port = gateway(app, node).and_then(|g| g.state).and_then(|s| s.bus.physical_address);
+    let addresses = crate::audio::hdmi::learned_addresses(app);
+    players::port_player(&app.cfg().audio, &addresses, port.as_deref()).map(|p| p.id)
+}
 
 /// One linked gateway and what the speaker does with it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -206,9 +225,14 @@ pub fn node(app: &App) -> String {
     format!("mediadeck_{}", &app.uid[..8])
 }
 
-/// idle, playing or paused. A paused DLNA stream keeps the output but counts as paused.
+/// The playback of the player phones play on: idle, playing or paused.
 pub fn playback(app: &App) -> &'static str {
-    let player = app.phones_player();
+    player_playback(app, &app.phones_player())
+}
+
+/// idle, playing or paused. A paused DLNA stream keeps the output but counts as paused; so does
+/// a paused phone on the player phones play on.
+fn player_playback(app: &App, player: &Player) -> &'static str {
     let source = player.output.current();
     let st = player.status.lock().unwrap();
     if source == Source::Network {
@@ -218,7 +242,8 @@ pub fn playback(app: &App) -> &'static str {
     if source != Source::Idle {
         return "playing";
     }
-    if app.track.lock().unwrap().status == "paused" && phone_connected(app) {
+    let phones = player.id == app.phones_player().id;
+    if phones && app.track.lock().unwrap().status == "paused" && phone_connected(app) {
         "paused"
     } else {
         "idle"
@@ -229,37 +254,28 @@ fn phone_connected(app: &App) -> bool {
     app.bluetooth.phones().iter().any(|p| p.connected)
 }
 
-/// Remote keys control playback; volume keys change the volume. Only while something plays
-/// or is paused: otherwise the TV keeps its keys for itself.
+/// Remote keys control playback; volume keys change the volume of the port's player. Remote
+/// keys only while a phone plays or is paused there: otherwise the TV keeps them for itself.
 fn on_event(app: &App, gateway: &str, e: &Event) {
     let (Some(device), Some(key)) = (&e.device, &e.key) else { return };
     if e.kind != "key" || e.origin.as_deref() == Some(&node(app)) {
         return;
     }
     let Some(link) = links(app).into_iter().find(|l| l.gateway == gateway) else { return };
+    let Some(player) = port_player(app, gateway) else { return };
     if link.volume_device() == Some(device.as_str()) {
-        let v = app.volume();
-        match key.as_str() {
-            "volume_up" => app.set_volume(v.saturating_add(5).min(100), false),
-            "volume_down" => app.set_volume(v.saturating_sub(5), false),
-            // Mute toggles: the next press brings the old level back.
-            "mute" => match VOLUME_BEFORE_MUTE.swap(0, Ordering::Relaxed) {
-                0 if v > 0 => {
-                    VOLUME_BEFORE_MUTE.store(v, Ordering::Relaxed);
-                    app.set_volume(0, false);
-                }
-                0 => {}
-                before => app.set_volume(before, false),
-            },
-            _ => {}
-        }
-        return;
+        return volume_key(app, &player, key);
     }
     let keys =
         link.remote_keys.as_ref().map(|r| r.keys.clone()).unwrap_or_else(|| AUTO_KEYS.map(String::from).to_vec());
     let wanted = link.remote_device() == Some(device.as_str()) && keys.contains(key);
     // Media keys reach the phone; DLNA playback has its own controller.
-    if !wanted || playback(app) == "idle" || app.phones_player().output.current() == Source::Network {
+    let phones = app.phones_player();
+    if !wanted
+        || player != phones.id
+        || player_playback(app, &phones) == "idle"
+        || phones.output.current() == Source::Network
+    {
         return;
     }
     let action = match key.as_str() {
@@ -271,74 +287,115 @@ fn on_event(app: &App, gateway: &str, e: &Event) {
     app.bluetooth.send(PhoneCommand::Media(action.into()));
 }
 
+fn volume_key(app: &App, player: &str, key: &str) {
+    let Some(v) = players::volume(&app.cfg().audio, player) else { return };
+    let set = |volume: u8| {
+        app.set_player_volume(player, volume, false);
+    };
+    match key {
+        "volume_up" => set(v.saturating_add(VOLUME_STEP).min(MAX_VOLUME)),
+        "volume_down" => set(v.saturating_sub(VOLUME_STEP)),
+        // Mute toggles: the next press brings the old level back.
+        "mute" => {
+            let before = VOLUME_BEFORE_MUTE.lock().unwrap().remove(player);
+            match before {
+                Some(before) => set(before),
+                None if v > 0 => {
+                    VOLUME_BEFORE_MUTE.lock().unwrap().insert(player.to_string(), v);
+                    set(0);
+                }
+                None => {}
+            }
+        }
+        _ => {}
+    }
+}
+
 /// TV keys from the ports.
 pub async fn listen(app: Arc<App>) {
     let Some(tv) = app.tv.get().cloned() else { return };
     let mut events = tv.events();
-    report_volume(&app, app.volume()); // the ports' virtual audio systems start at a default
+    show_volumes(&app); // the ports' virtual audio systems start at a default
     while let Some((node, event)) = events.recv().await {
         on_event(&app, &node, &event);
     }
 }
 
-/// Watches playback and phones; runs the rules of every link on each change.
+/// Watches each player's playback and the phones; runs the rules of the ports of a player
+/// when its playback changes, and of the phones' player when a phone comes or goes.
 pub async fn run(app: Arc<App>) {
     let mut rx = app.changed.subscribe();
-    let (mut last_playback, mut last_phone, mut last_volume) = ("idle", phone_connected(&app), None::<u8>);
-    let mut last_source = Source::Idle;
+    // By player: its playback, and the source that played last.
+    let mut last: BTreeMap<String, (&'static str, Source)> = BTreeMap::new();
+    let mut last_phone = phone_connected(&app);
+    let mut shown = BTreeMap::new();
     loop {
         if rx.changed().await.is_err() {
             return;
         }
-        let (playback, phone, source) = (playback(&app), phone_connected(&app), app.phones_player().output.current());
-        if source != Source::Idle {
-            last_source = source;
-        }
-        if playback != last_playback {
-            PLAYBACK_CHANGES.fetch_add(1, Ordering::Relaxed);
-            if playback == "playing" {
-                fire(&app, "playing", Some(source));
-            } else if last_playback == "playing" {
-                fire(&app, "idle", Some(last_source));
+        for id in players::players(&app.cfg().audio).into_iter().map(|p| p.id) {
+            let player = app.players.get(&id);
+            let (now, source) = (player_playback(&app, &player), player.output.current());
+            let (before, mut last_source) = last.get(&id).copied().unwrap_or(("idle", Source::Idle));
+            if source != Source::Idle {
+                last_source = source;
             }
-            last_playback = playback;
+            if now != before {
+                *PLAYBACK_CHANGES.lock().unwrap().entry(id.clone()).or_default() += 1;
+                if now == "playing" {
+                    fire(&app, &id, "playing", Some(source));
+                } else if before == "playing" {
+                    fire(&app, &id, "idle", Some(last_source));
+                }
+            }
+            last.insert(id, (now, last_source));
         }
+        let phone = phone_connected(&app);
         if phone != last_phone {
-            fire(&app, if phone { "phone_connected" } else { "phone_disconnected" }, None);
+            fire(&app, &app.phones_player().id, if phone { "phone_connected" } else { "phone_disconnected" }, None);
             last_phone = phone;
         }
-        let volume = app.volume();
-        if last_volume != Some(volume) {
-            last_volume = Some(volume);
-            report_volume(&app, volume);
-        }
+        report_volumes(&app, &mut shown);
     }
 }
 
 /// Remote keys that control playback.
 const AUTO_KEYS: [&str; 5] = ["play", "pause", "stop", "next", "previous"];
 
-/// The gateway's virtual audio system shows the speaker's volume on the TV.
-pub fn report_volume(app: &Arc<App>, volume: u8) {
+/// Show every port's volume on its TV now, e.g. when TV volume keys were just turned on.
+pub fn show_volumes(app: &Arc<App>) {
+    report_volumes(app, &mut BTreeMap::new());
+}
+
+/// The gateway's virtual audio system shows the volume of the port's player on the TV. Only
+/// volumes that differ from `shown` (by port) are sent.
+fn report_volumes(app: &Arc<App>, shown: &mut BTreeMap<String, u8>) {
+    let cfg = app.cfg();
     for link in links(app) {
-        if let Some(device) = link.volume_device().map(String::from) {
-            // Only to a device the gateway has (a port without the virtual audio system has none).
-            let known = gateway(app, &link.gateway).and_then(|g| g.devices);
-            if !known.is_some_and(|d| d.devices.iter().any(|x| x.id == device)) {
-                continue;
-            }
-            let target =
-                Target { device, volume: Some(crate::mqtt::peerlink::Volume::Level(volume)), ..Default::default() };
-            let mut cmd = Command::new(id(), node(app), Action::Apply);
-            cmd.reply = false;
-            cmd.targets.push(target);
-            send(app, &link.gateway, cmd, 0);
+        let Some(device) = link.volume_device().map(String::from) else { continue };
+        // Only to a device the gateway has (a port without the virtual audio system has none).
+        let known = gateway(app, &link.gateway).and_then(|g| g.devices);
+        if !known.is_some_and(|d| d.devices.iter().any(|x| x.id == device)) {
+            continue;
         }
+        let Some(volume) = port_player(app, &link.gateway).and_then(|p| players::volume(&cfg.audio, &p)) else {
+            continue;
+        };
+        if shown.insert(link.gateway.clone(), volume) == Some(volume) {
+            continue;
+        }
+        let target =
+            Target { device, volume: Some(crate::mqtt::peerlink::Volume::Level(volume)), ..Default::default() };
+        let mut cmd = Command::new(id(), node(app), Action::Apply);
+        cmd.reply = false;
+        cmd.targets.push(target);
+        send(app, &link.gateway, cmd, None);
     }
 }
 
-fn fire(app: &Arc<App>, when: &str, source: Option<Source>) {
-    for link in links(app) {
+/// Run the rules for `when` on the ports of `player`.
+fn fire(app: &Arc<App>, player: &str, when: &str, source: Option<Source>) {
+    for link in links(app).into_iter().filter(|l| port_player(app, &l.gateway).as_deref() == Some(player)) {
         let auto = if link.auto { auto_rules(app, &link) } else { Vec::new() };
         for rule in link.rules.iter().chain(&auto).filter(|r| r.when == when) {
             let source_ok = match (rule.source.as_str(), source) {
@@ -361,7 +418,7 @@ fn fire(app: &Arc<App>, when: &str, source: Option<Source>) {
                 rule.delay_secs
             };
             log::info!("link {}: {when} -> {:?}", link.gateway, rule.action);
-            send(app, &link.gateway, cmd, local_delay);
+            send(app, &link.gateway, cmd, (local_delay > 0).then_some((local_delay, player)));
         }
     }
 }
@@ -373,15 +430,16 @@ fn id() -> String {
     )
 }
 
-/// Run a command on a port, after `delay_secs` if playback did not change meanwhile (pause,
-/// play, pause again restarts the wait).
-fn send(app: &Arc<App>, gateway: &str, cmd: Command, delay_secs: u64) {
+/// Run a command on a port; with `delay` (seconds, player) only if that player's playback did
+/// not change meanwhile (pause, play, pause again restarts the wait).
+fn send(app: &Arc<App>, gateway: &str, cmd: Command, delay: Option<(u64, &str)>) {
     let Some(tv) = app.tv.get().cloned() else { return };
-    let (gateway, changes, app) = (gateway.to_string(), PLAYBACK_CHANGES.load(Ordering::Relaxed), app.clone());
+    let delay = delay.map(|(secs, player)| (secs, player.to_string(), playback_changes(player)));
+    let (gateway, app) = (gateway.to_string(), app.clone());
     tokio::spawn(async move {
-        if delay_secs > 0 {
-            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
-            if PLAYBACK_CHANGES.load(Ordering::Relaxed) != changes {
+        if let Some((secs, player, changes)) = delay {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            if playback_changes(&player) != changes {
                 return;
             }
         }
@@ -474,7 +532,8 @@ mod tests {
     async fn the_tv_shows_the_volume() {
         let link = Link { gateway: "tv1".into(), auto: true, ..Default::default() };
         let (app, ports) = app_with(link, vec!["board_audio"]);
-        report_volume(&app, 40);
+        app.set_volume(40, true);
+        show_volumes(&app);
         let commands = sent(&ports).await;
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].1.targets[0].volume, Some(crate::mqtt::peerlink::Volume::Level(40)));
@@ -484,7 +543,7 @@ mod tests {
     async fn no_volume_for_a_port_without_the_device() {
         let link = Link { gateway: "tv1".into(), auto: true, ..Default::default() };
         let (app, ports) = app_with(link, vec!["tv"]);
-        report_volume(&app, 40);
+        show_volumes(&app);
         assert!(sent(&ports).await.is_empty());
     }
 
@@ -520,10 +579,12 @@ mod tests {
         };
         let link = Link { gateway: "tv1".into(), rules: vec![rule], ..Default::default() };
         let (app, ports) = app_with(link, vec!["audio"]);
-        fire(&app, "playing", Some(Source::Bluetooth));
-        fire(&app, "idle", Some(Source::Bluetooth));
+        let phones = app.phones_player().id.clone();
+        fire(&app, &phones, "playing", Some(Source::Bluetooth));
+        fire(&app, &phones, "idle", Some(Source::Bluetooth));
+        fire(&app, "another_player", "playing", Some(Source::Network));
         let commands = sent(&ports).await;
-        assert_eq!(commands.len(), 1);
+        assert_eq!(commands.len(), 1, "only the rules of the port's own player");
         assert_eq!((commands[0].0.as_str(), commands[0].1.action), ("tv1", Action::SessionStart));
     }
 

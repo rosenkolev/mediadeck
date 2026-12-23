@@ -103,7 +103,7 @@ async fn put_links(State(app): State<Arc<App>>, Json(links): Json<Vec<crate::aud
     }
     app.notify();
     // TV volume keys just turned on: the TV shows the speaker's level at once.
-    crate::audio::tv_link::report_volume(&app, app.volume());
+    crate::audio::tv_link::show_volumes(&app);
     StatusCode::NO_CONTENT
 }
 

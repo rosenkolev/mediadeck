@@ -6,10 +6,12 @@
 //!   in no group has just its own volume.
 //! - Phones play on one player. When that player goes away, they play on the player that now
 //!   has the output they played on.
+//! - An HDMI port with TV control belongs to the player with an output on that port. A port
+//!   that no output is known to play on belongs to the player phones play on.
 
 use crate::domain::settings::Audio;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// The group made when an older version upgrades: it keeps the ids Home Assistant knows.
 pub const MAIN_GROUP: &str = "main";
@@ -88,6 +90,13 @@ pub fn phones_player(audio: &Audio) -> Option<Player> {
     let all = players(audio);
     let chosen = all.iter().position(|p| p.id == audio.phones_play_on).unwrap_or(0);
     all.into_iter().nth(chosen)
+}
+
+/// The player an HDMI port belongs to. `addresses`: the HDMI address each output learned from
+/// the receiver or TV it played to, by device; `port`: the port's own address, if known.
+pub fn port_player(audio: &Audio, addresses: &HashMap<String, String>, port: Option<&str>) -> Option<Player> {
+    let on_port = |p: &Player| p.outputs.iter().any(|d| port.is_some() && addresses.get(d).map(String::as_str) == port);
+    players(audio).into_iter().find(on_port).or_else(|| phones_player(audio))
 }
 
 /// The volume of one player: its group's, or its output's.
@@ -336,6 +345,18 @@ mod tests {
         assert_eq!(a.phones_play_on, "g1");
         remove_group(&mut a, "g1").unwrap();
         assert_eq!(a.phones_play_on, "hw_1");
+    }
+
+    #[test]
+    fn an_hdmi_port_belongs_to_the_player_that_plays_on_it() {
+        let mut a = audio(&["hdmi", "jack", "usb"]);
+        a.groups = vec![group("g1", &["hdmi", "jack"])];
+        a.phones_play_on = "usb".into();
+        let addresses = HashMap::from([("hdmi".to_string(), "1.0.0.0".to_string())]);
+        let player = |port| port_player(&a, &addresses, port).map(|p| p.id);
+        assert_eq!(player(Some("1.0.0.0")), Some("g1".into()));
+        assert_eq!(player(Some("2.0.0.0")), Some("usb".into()), "no output there: the phones' player");
+        assert_eq!(player(None), Some("usb".into()));
     }
 
     #[test]

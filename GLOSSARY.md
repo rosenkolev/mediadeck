@@ -36,3 +36,15 @@ _Avoid_: Input, stream
 
 **Phones play on**:
 The **Player** that phones play on. All phones play on the same **Player**.
+
+## TV
+
+**HDMI port**:
+One HDMI connector of the board with TV control (HDMI-CEC). The TV and receiver on it are its
+devices.
+_Avoid_: Gateway, CEC adapter
+
+**Port's player**:
+The **Player** an **HDMI port** belongs to: the one with an **Output** on that port, else the
+**Player** that phones play on. The port's TV volume keys change its **Volume**, and the port's
+rules follow its playback.
