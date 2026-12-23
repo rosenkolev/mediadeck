@@ -6,6 +6,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+const NO_CONTENT: u16 = 204;
 
 struct Deck {
     child: Child,
@@ -62,10 +63,15 @@ impl Deck {
         read_json(self.page_call("GET", path).call().unwrap())
     }
 
-    /// The status, and the reply when it is JSON.
     fn put_json(&self, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
-        let call = self.page_call("PUT", path).set("Content-Type", "application/json");
+        self.send_json("PUT", path, body)
+    }
+
+    /// The status, and the reply when it is JSON.
+    fn send_json(&self, method: &str, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        let call = self.page_call(method, path).set("Content-Type", "application/json");
         match call.send_string(&body.to_string()) {
+            Ok(r) if r.status() == NO_CONTENT => (r.status(), serde_json::Value::Null),
             Ok(r) => (r.status(), read_json(r)),
             Err(ureq::Error::Status(code, _)) => (code, serde_json::Value::Null),
             Err(e) => panic!("{e}"),
@@ -170,4 +176,39 @@ fn pairing_without_bluetooth_does_not_open_a_window() {
     assert_eq!(status(deck.page_call("POST", "/api/pair").call()), 204);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(deck.json("/api/state")["pairing_secs_left"], 0);
+}
+
+#[test]
+fn groups_make_players_of_their_own() {
+    let deck = Deck::start("groups", &[]);
+    let mut page = deck.json("/api/config");
+    let output = |device: &str| serde_json::json!({ "device": device, "name": device, "enabled": true });
+    page["outputs"] = serde_json::json!([output("null"), output("hw:CARD=a,DEV=0"), output("hw:CARD=b,DEV=0")]);
+    assert_eq!(deck.put_json("/api/config", page).0, 200);
+
+    let group = serde_json::json!({ "name": "Speakers", "default_volume": 40, "outputs": ["hw:CARD=a,DEV=0", "hw:CARD=b,DEV=0"] });
+    let (code, reply) = deck.send_json("POST", "/api/groups", group);
+    assert_eq!((code, reply["id"].as_str()), (200, Some("g1")));
+    let players = |deck: &Deck| deck.json("/api/state")["players"].as_array().unwrap().clone();
+    let ids: Vec<_> = players(&deck).iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids, ["null", "g1"]);
+
+    assert_eq!(deck.send_json("POST", "/api/players/g1/volume", serde_json::json!({ "volume": 70 })).0, NO_CONTENT);
+    assert_eq!(players(&deck)[1]["volume"], 70);
+    assert_eq!(deck.send_json("POST", "/api/phones/player", serde_json::json!({ "player": "g1" })).0, NO_CONTENT);
+    assert_eq!(deck.json("/api/state")["phones_play_on"], "g1");
+
+    let renderer = ureq::get(&deck.url("/dlna/g1/description.xml")).call().unwrap().into_string().unwrap();
+    assert!(renderer.contains("<friendlyName>Speakers</friendlyName>"));
+
+    assert_eq!(deck.send_json("DELETE", "/api/groups/g1", serde_json::Value::Null).0, NO_CONTENT);
+    assert_eq!(deck.json("/api/state")["phones_play_on"], "hw_card_a_dev_0", "phones stay on an output they played on");
+    assert_eq!(status(ureq::get(&deck.url("/dlna/g1/description.xml")).call()), 404);
+}
+
+#[test]
+fn a_group_needs_two_outputs() {
+    let deck = Deck::start("small-group", &[]);
+    let group = serde_json::json!({ "name": "Alone", "default_volume": 40, "outputs": ["default"] });
+    assert_eq!(deck.send_json("POST", "/api/groups", group).0, 400);
 }

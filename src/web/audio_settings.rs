@@ -52,7 +52,7 @@ impl From<&Settings> for AudioPage {
             adapter: s.bluetooth.adapter.clone(),
             outputs: s.audio.outputs.clone(),
             latency_ms: s.audio.latency_ms,
-            volume: s.audio.volume,
+            volume: crate::domain::players::volume(&s.audio, &s.audio.phones_play_on).unwrap_or_default(),
             max_volume: s.audio.max_volume,
             pairing_window_secs: s.bluetooth.pairing_window_secs,
             max_bitpool: s.bluetooth.max_bitpool,

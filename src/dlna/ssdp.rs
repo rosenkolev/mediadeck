@@ -1,4 +1,5 @@
-//! SSDP announcements so Home Assistant and Music Assistant discover the DLNA renderer.
+//! SSDP announcements so Home Assistant and Music Assistant discover the DLNA renderers,
+//! one per player.
 //! Needs host networking (multicast 239.255.255.250:1900).
 
 use crate::audio::app::App;
@@ -11,8 +12,9 @@ use tokio::net::UdpSocket;
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const PORT: u16 = 1900;
 
-fn targets(uid: &str) -> Vec<(String, String)> {
-    let udn = format!("uuid:{uid}");
+/// What one renderer announces: (notification type, unique service name).
+fn targets(udn: &str) -> Vec<(String, String)> {
+    let udn = udn.to_string();
     let mut v = vec![("upnp:rootdevice".to_string(), format!("{udn}::upnp:rootdevice")), (udn.clone(), udn.clone())];
     for t in [
         "urn:schemas-upnp-org:device:MediaRenderer:1",
@@ -46,17 +48,17 @@ pub async fn run(app: Arc<App>) {
     };
     let port = app.cfg().web.port;
     let server = format!("Linux UPnP/1.0 MediaDeck/{}", crate::VERSION);
-    let tg = targets(&app.uid);
     let group: SocketAddr = SocketAddrV4::new(GROUP, PORT).into();
     log::info!("SSDP announcing DLNA renderer");
 
     let notify = |kind: &str| -> Vec<String> {
         let ip = crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default();
-        tg.iter()
-            .map(|(nt, usn)| {
+        renderers(&app)
+            .into_iter()
+            .map(|(player, nt, usn)| {
                 format!(
                     "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nCACHE-CONTROL: max-age=1800\r\n\
-LOCATION: http://{ip}:{port}/dlna/description.xml\r\nNT: {nt}\r\nNTS: {kind}\r\nSERVER: {server}\r\nUSN: {usn}\r\n\r\n"
+LOCATION: http://{ip}:{port}/dlna/{player}/description.xml\r\nNT: {nt}\r\nNTS: {kind}\r\nSERVER: {server}\r\nUSN: {usn}\r\n\r\n"
                 )
             })
             .collect()
@@ -84,16 +86,26 @@ LOCATION: http://{ip}:{port}/dlna/description.xml\r\nNT: {nt}\r\nNTS: {kind}\r\n
                 }
                 let st = header(&msg, "ST").unwrap_or_default();
                 let ip = crate::net::local_ip_for(src).map(|i| i.to_string()).unwrap_or_default();
-                for (nt, usn) in tg.iter().filter(|(nt, _)| st == "ssdp:all" || st == *nt) {
+                for (player, nt, usn) in renderers(&app).into_iter().filter(|(_, nt, _)| st == "ssdp:all" || st == *nt) {
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\n\
-        LOCATION: http://{ip}:{port}/dlna/description.xml\r\nSERVER: {server}\r\nST: {nt}\r\nUSN: {usn}\r\n\r\n"
+        LOCATION: http://{ip}:{port}/dlna/{player}/description.xml\r\nSERVER: {server}\r\nST: {nt}\r\nUSN: {usn}\r\n\r\n"
                     );
                     let _ = sock.send_to(resp.as_bytes(), src).await;
                 }
             }
         }
     }
+}
+
+/// Every renderer's announcements: (player, notification type, unique service name).
+fn renderers(app: &App) -> Vec<(String, String, String)> {
+    let all = crate::domain::players::players(&app.cfg().audio);
+    let each = all.into_iter().flat_map(|p| {
+        let udn = crate::dlna::renderer::udn(app, &p.id);
+        targets(&udn).into_iter().map(move |(nt, usn)| (p.id.clone(), nt, usn))
+    });
+    each.collect()
 }
 
 fn is_local(ip: std::net::IpAddr) -> bool {

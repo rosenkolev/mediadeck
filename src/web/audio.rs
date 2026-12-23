@@ -2,6 +2,7 @@
 
 use crate::application::bluetooth::Command;
 use crate::audio::app::App;
+use crate::domain::players::{Group, GroupError};
 use crate::domain::settings::{safe_alsa_device, safe_alsa_mixer};
 use crate::web::audio_settings::AudioPage;
 use axum::extract::{Path, State};
@@ -27,6 +28,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/pair", post(pair))
         .route("/api/pair/cancel", post(pair_cancel))
         .route("/api/volume", post(volume))
+        .route("/api/groups", post(save_group))
+        .route("/api/groups/{id}", axum::routing::delete(remove_group))
+        .route("/api/players/{id}/volume", post(player_volume))
+        .route("/api/phones/player", post(phones_player))
         .route("/api/media/{action}", post(media))
         .route("/api/devices/{addr}/{action}", post(device))
         .route("/api/checks", post(run_checks))
@@ -142,6 +147,69 @@ struct VolumeReq {
 async fn volume(State(app): State<Arc<App>>, Json(req): Json<VolumeReq>) -> StatusCode {
     app.set_volume(req.volume.min(100), false); // saved by the saver task
     StatusCode::NO_CONTENT
+}
+
+async fn player_volume(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): Json<VolumeReq>) -> StatusCode {
+    if app.set_player_volume(&id, req.volume.min(100), false) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+/// The group dialog: a title, a default volume and the outputs. Empty id: a new group.
+#[derive(Deserialize)]
+struct GroupForm {
+    #[serde(default)]
+    id: String,
+    name: String,
+    default_volume: u8,
+    outputs: Vec<String>,
+}
+
+async fn save_group(State(app): State<Arc<App>>, Json(form): Json<GroupForm>) -> Response {
+    let current = app.cfg().audio.groups.iter().find(|g| g.id == form.id).map(|g| g.volume);
+    let group = Group {
+        id: form.id,
+        name: form.name,
+        volume: current.unwrap_or(form.default_volume),
+        default_volume: form.default_volume,
+        outputs: form.outputs,
+    };
+    match app.save_group(group) {
+        Ok((id, removed)) => Json(serde_json::json!({ "id": id, "removed": removed })).into_response(),
+        Err(e) => group_error(e),
+    }
+}
+
+async fn remove_group(State(app): State<Arc<App>>, Path(id): Path<String>) -> Response {
+    match app.remove_group(&id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => group_error(e),
+    }
+}
+
+fn group_error(e: GroupError) -> Response {
+    let (status, msg) = match e {
+        GroupError::NoName => (StatusCode::BAD_REQUEST, "A group needs a title.".to_string()),
+        GroupError::TooFewOutputs => (StatusCode::BAD_REQUEST, "A group needs two or more outputs.".to_string()),
+        GroupError::UnknownOutput(d) => (StatusCode::BAD_REQUEST, format!("No output \"{d}\".")),
+        GroupError::UnknownGroup(id) => (StatusCode::NOT_FOUND, format!("No group \"{id}\".")),
+    };
+    (status, Json(serde_json::json!({ "error": msg }))).into_response()
+}
+
+#[derive(Deserialize)]
+struct PlayerReq {
+    player: String,
+}
+
+async fn phones_player(State(app): State<Arc<App>>, Json(req): Json<PlayerReq>) -> StatusCode {
+    if app.set_phones_player(&req.player) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
+    }
 }
 
 #[derive(Deserialize)]

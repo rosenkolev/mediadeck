@@ -1,6 +1,7 @@
 //! The settings of one MediaDeck: what the user chose, and the rules that keep it valid.
 
 use crate::domain::cec::quirks::QuirkOverride;
+use crate::domain::players::{self, Group};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -88,12 +89,16 @@ pub struct Keys {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Audio {
-    /// All enabled outputs play at the same time.
     pub outputs: Vec<Output>,
+    /// Outputs that play the same sound, in sync (see `players`).
+    pub groups: Vec<Group>,
+    /// The player phones play on.
+    pub phones_play_on: String,
     /// Output buffer (jitter buffer) in milliseconds.
     pub latency_ms: u32,
-    /// Main volume 0..100.
-    pub volume: u8,
+    /// The main volume of versions without groups: read once, to upgrade, and never saved.
+    #[serde(rename = "volume", skip_serializing)]
+    pub old_main_volume: Option<u8>,
     /// Highest volume a source may set.
     pub max_volume: u8,
     /// Resume the phone after Home Assistant or DLNA playback ends.
@@ -113,7 +118,7 @@ pub struct Output {
     pub enabled: bool,
     /// Extra delay to line up with slower outputs (TVs add 50-150 ms).
     pub delay_ms: u32,
-    /// Output volume 0..100, on top of the main volume.
+    /// 0..100: the output's volume when it plays alone, its level when it is in a group.
     pub volume: u8,
     pub default_volume: u8,
     /// "" = software volume, "auto" = the card's mixer if found, else an ALSA mixer control.
@@ -216,8 +221,10 @@ impl Default for Audio {
     fn default() -> Self {
         Audio {
             outputs: vec![Output::default()],
+            groups: Vec::new(),
+            phones_play_on: String::new(),
             latency_ms: 200,
-            volume: 50,
+            old_main_volume: None,
             max_volume: 100,
             resume_bluetooth: true,
             restore_default_volumes: true,
@@ -282,6 +289,9 @@ impl Settings {
             self.name = DEFAULT_NAME.into();
         }
         self.bluetooth.sanitize();
+        if let Some(main_volume) = self.audio.old_main_volume.take() {
+            players::upgrade(&mut self.audio, main_volume.min(100), &self.name);
+        }
         let corrections = self.audio.sanitize();
         self.tv.values_mut().for_each(TvPort::sanitize);
         corrections
@@ -310,7 +320,6 @@ impl Bluetooth {
 
 impl Audio {
     fn sanitize(&mut self) -> Vec<Correction> {
-        self.volume = self.volume.min(100);
         self.max_volume = self.max_volume.clamp(1, 100);
         self.latency_ms = self.latency_ms.clamp(40, 1000);
         let mut corrections = Vec::new();
@@ -332,6 +341,7 @@ impl Audio {
         if self.outputs.is_empty() {
             self.outputs.push(Output::default());
         }
+        players::sanitize_groups(self);
         corrections
     }
 
@@ -515,14 +525,24 @@ mod tests {
     #[test]
     fn sanitize_keeps_values_in_range() {
         let mut s = Settings { name: "  ".into(), ..Default::default() };
-        s.audio.volume = 200;
+        s.audio.outputs[0].volume = 200;
         s.bluetooth.agent = "auto".into();
         s.tv.insert("p".into(), TvPort { device_type: "tv".into(), ..Default::default() });
         s.sanitize();
         assert_eq!(s.name, DEFAULT_NAME);
-        assert_eq!(s.audio.volume, 100);
+        assert_eq!(s.audio.outputs[0].volume, 100);
         assert_eq!(s.bluetooth.agent, "default");
         assert_eq!(s.tv_port("p").device_type, "playback");
+    }
+
+    #[test]
+    fn a_file_from_before_groups_is_upgraded_once() {
+        let json = r#"{"audio":{"volume":40,"outputs":[{"device":"hw:0"},{"device":"hw:1"}]}}"#;
+        let mut s: Settings = serde_json::from_str(json).unwrap();
+        s.sanitize();
+        assert_eq!(s.audio.groups.len(), 1);
+        assert_eq!(s.audio.groups[0].volume, 40);
+        assert!(serde_json::to_value(&s).unwrap()["audio"].get("volume").is_none());
     }
 
     #[test]

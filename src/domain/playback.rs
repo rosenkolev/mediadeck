@@ -92,11 +92,6 @@ pub fn restores_default_volumes(idle_since: u64, now: u64, enabled: bool) -> boo
     enabled && idle_since != 0 && now.saturating_sub(idle_since) >= LONG_SILENCE_SECS
 }
 
-/// A volume asked for, within the highest volume allowed.
-pub fn allowed_volume(asked: u8, max: u8) -> u8 {
-    asked.min(max)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,11 +138,5 @@ mod tests {
         assert!(!restores_default_volumes(100, 100 + LONG_SILENCE_SECS - 1, true));
         assert!(!restores_default_volumes(0, 1000, true));
         assert!(!restores_default_volumes(100, 1000, false));
-    }
-
-    #[test]
-    fn volume_stays_under_the_maximum() {
-        assert_eq!(allowed_volume(90, 70), 70);
-        assert_eq!(allowed_volume(40, 70), 40);
     }
 }

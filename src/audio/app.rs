@@ -1,12 +1,14 @@
 use crate::application::bluetooth::{Bluetooth, Command};
 use crate::application::problems::Problems;
 use crate::application::settings::SettingsService;
-use crate::domain::playback::{allowed_volume, restores_default_volumes};
+use crate::audio::players::{Player, Players};
+use crate::domain::playback::restores_default_volumes;
+use crate::domain::players::{self, Group, GroupError};
 use crate::domain::problems::Problem;
 use crate::domain::settings::{Output, Settings};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -16,16 +18,6 @@ pub struct Stream {
     pub sample_rate: u32,
     pub channels: u32,
     pub bitpool: u8,
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct Status {
-    pub track: Track,
-    pub stream: Option<Stream>,
-    /// DLNA / Home Assistant playback.
-    pub network: Option<NetworkPlayback>,
-    /// Live state of each output while a stream plays.
-    pub outputs: Vec<OutputStatus>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -42,6 +34,7 @@ pub struct NetworkPlayback {
     pub state: String,
 }
 
+pub use crate::audio::players::PlayerStatus;
 pub use crate::domain::playback::{Source, Track};
 
 #[derive(Default, Serialize)]
@@ -56,29 +49,26 @@ pub struct App {
     /// Stable id of this installation (MQTT node id, DLNA UDN).
     pub uid: String,
     pub settings: Arc<SettingsService>,
-    pub status: Mutex<Status>,
-    pub volume: AtomicU8,
+    /// What the phone plays, from AVRCP.
+    pub track: Mutex<Track>,
     pub stats: Stats,
     pub bluetooth: Arc<Bluetooth>,
     pub changed: watch::Sender<u64>,
-    pub output: crate::audio::player::OutputArbiter,
-    /// Bumped when the output list changes; running streams reopen their outputs.
+    /// Each group, and each output in no group, plays on its own.
+    pub players: Players,
+    /// Bumped when the outputs or groups change; running streams reopen their outputs.
     pub outputs_gen: AtomicU64,
-    /// Unix seconds since the output went idle (0 = playing).
-    pub idle_since: AtomicU64,
+    /// Unix seconds since every player went idle (0 = something plays).
+    idle_since: AtomicU64,
     /// User the app runs as (see `privilege`).
     pub privilege: crate::privilege::Privilege,
     /// Setup problems, most severe first (see `checks`).
     problems: Problems,
     /// Run the setup checks now.
     pub check_now: tokio::sync::Notify,
-    /// Outputs kept open (playing silence) between streams, with their parking number.
-    parked: Mutex<Option<(u64, crate::audio::group::OutputGroup)>>,
-    park_seq: AtomicU64,
-    /// Gateways found on the peer channel (see `link`).
     /// The HDMI ports with TV control, once they are found.
     pub tv: std::sync::OnceLock<Arc<dyn crate::audio::tv_link::TvPorts>>,
-    /// Linked gateways and their rules (see `link`).
+    /// Linked HDMI ports and their rules (see `tv_link`).
     pub links: Mutex<Vec<crate::audio::tv_link::Link>>,
     /// The broker ("host:port") while connected.
     pub mqtt_broker: Mutex<Option<String>>,
@@ -97,81 +87,34 @@ impl App {
         Arc::new(App {
             data_dir,
             uid,
-            volume: AtomicU8::new(settings.get().audio.volume),
             settings,
-            status: Mutex::new(Status::default()),
+            track: Mutex::new(Track::default()),
             stats: Stats::default(),
             bluetooth,
             changed,
-            output: crate::audio::player::OutputArbiter::default(),
+            players: Players::default(),
             outputs_gen: AtomicU64::new(0),
             idle_since: AtomicU64::new(now()),
             privilege,
             problems: Problems::default(),
             check_now: tokio::sync::Notify::new(),
-            parked: Mutex::new(None),
-            park_seq: AtomicU64::new(0),
             tv: std::sync::OnceLock::new(),
             links,
             mqtt_broker: Mutex::new(None),
         })
     }
 
-    /// A stream ended: keep its outputs open, playing silence, so the next stream (the
-    /// next song, the phone resuming) starts without the click of a card powering up.
-    /// They close after `LINGER` if nothing takes them over.
-    pub fn park_outputs(self: &Arc<Self>, group: crate::audio::group::OutputGroup) {
-        if group.is_empty() || !group.park() {
-            group.close(false);
-            return;
-        }
-        let id = self.park_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let old = self.parked.lock().unwrap().replace((id, group));
-        if let Some((_, old)) = old {
-            old.close(false);
-        }
-        let app = self.clone();
-        let _ = std::thread::Builder::new().name("park".into()).spawn(move || {
-            std::thread::sleep(crate::audio::group::LINGER);
-            let expired = {
-                let mut p = app.parked.lock().unwrap();
-                if p.as_ref().map(|(i, _)| *i) == Some(id) {
-                    p.take()
-                } else {
-                    None
-                }
-            };
-            if let Some((_, g)) = expired {
-                g.close(false);
-            }
-        });
+    /// The player phones play on. Never fails: with no output on, an empty one.
+    pub fn phones_player(&self) -> Arc<Player> {
+        let id = players::phones_player(&self.cfg().audio).map(|p| p.id).unwrap_or_default();
+        self.players.get(&id)
     }
 
-    /// The parked outputs, if they suit a stream of this format.
-    pub fn take_parked(
-        &self,
-        rate: u32,
-        channels: u32,
-        gen: u64,
-        latency_ms: u32,
-    ) -> Option<crate::audio::group::OutputGroup> {
-        let mut p = self.parked.lock().unwrap();
-        if p.as_ref().is_some_and(|(_, g)| g.compatible(rate, channels, gen, latency_ms) && g.alive()) {
-            p.take().map(|(_, g)| g)
-        } else {
-            None
-        }
-    }
-
-    /// Close the parked outputs (in the background), so another stream can open the cards.
-    pub fn evict_parked(&self) {
-        if let Some((_, g)) = self.parked.lock().unwrap().take() {
-            let _ = std::thread::Builder::new().name("unpark".into()).spawn(move || g.close(false));
-        }
-    }
-
-    pub fn outputs_parked(&self) -> bool {
-        self.parked.lock().unwrap().is_some()
+    /// The enabled outputs a player plays on now; none if the player is gone.
+    pub fn player_outputs(&self, id: &str) -> Vec<Output> {
+        let cfg = self.cfg();
+        let devices = players::players(&cfg.audio).into_iter().find(|p| p.id == id).map(|p| p.outputs);
+        devices.unwrap_or_default().iter().filter_map(|d| cfg.audio.output(d).cloned()).collect()
     }
 
     /// Add or update a setup problem. Logged once, when it appears or changes.
@@ -204,62 +147,77 @@ impl App {
         self.changed.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    pub fn update_status(&self, f: impl FnOnce(&mut Status)) {
-        f(&mut self.status.lock().unwrap());
+    pub fn update_status(&self, player: &Player, f: impl FnOnce(&mut PlayerStatus)) {
+        f(&mut player.status.lock().unwrap());
         self.notify();
     }
 
+    pub fn set_track(&self, track: Track) {
+        *self.track.lock().unwrap() = track;
+        self.notify();
+    }
+
+    /// The volume of the player phones play on.
     pub fn volume(&self) -> u8 {
-        self.volume.load(Ordering::Relaxed)
+        let cfg = self.cfg();
+        players::volume(&cfg.audio, &cfg.audio.phones_play_on).unwrap_or_default()
     }
 
-    /// Set master volume. `from_bt` avoids echoing a phone change back to the phone.
+    /// Set the volume of the player phones play on. `from_bt` avoids echoing a phone change
+    /// back to the phone.
     pub fn set_volume(&self, v: u8, from_bt: bool) {
-        let v = allowed_volume(v, self.cfg().audio.max_volume);
-        if self.volume.swap(v, Ordering::Relaxed) == v {
-            return;
-        }
-        if !from_bt {
-            self.bluetooth.send(Command::VolumeChanged(v));
-        }
-        self.settings.update(|s| s.audio.volume = v);
-        self.notify();
+        let id = self.cfg().audio.phones_play_on.clone();
+        self.set_player_volume(&id, v, from_bt);
     }
 
-    /// Current volume of one output (0..100); 100 if unknown.
-    pub fn output_volume(&self, device: &str) -> u8 {
-        self.cfg().audio.output(device).map(|o| o.volume).unwrap_or(100)
+    /// Set one player's volume. False: no such player.
+    pub fn set_player_volume(&self, player: &str, v: u8, from_bt: bool) -> bool {
+        let before = players::volume(&self.cfg().audio, player);
+        let Some(before) = before else { return false };
+        self.settings.update(|s| {
+            players::set_volume(&mut s.audio, player, v);
+        });
+        let cfg = self.cfg();
+        let now = players::volume(&cfg.audio, player).unwrap_or(before);
+        if now != before {
+            if !from_bt && player == cfg.audio.phones_play_on {
+                self.bluetooth.send(Command::VolumeChanged(now));
+            }
+            self.notify();
+        }
+        true
     }
 
-    /// Set one output's volume. Takes effect within ~50 ms; no reopen needed.
+    /// Set one output's own volume: its level in a group, or its volume alone. Takes effect
+    /// within ~50 ms; no reopen needed.
     pub fn set_output_volume(&self, device: &str, volume: u8) -> bool {
         let found = self.cfg().audio.output(device).is_some();
         if found {
-            self.settings.update(|s| s.audio.output_mut(device).into_iter().for_each(|o| o.volume = volume));
+            self.settings.update(|s| s.audio.output_mut(device).into_iter().for_each(|o| o.volume = volume.min(100)));
             self.notify();
         }
         found
     }
 
-    /// Put every output back to its default volume.
+    /// Put every output and group back to its default volume.
     pub fn restore_default_volumes(&self) {
-        self.settings.update(|s| s.audio.outputs.iter_mut().for_each(|o| o.volume = o.default_volume));
+        self.settings.update(|s| players::restore_default_volumes(&mut s.audio));
         self.notify();
     }
 
-    /// Call when a source starts playing. After a long silence, output volumes
-    /// go back to their defaults (if enabled), so a loud evening does not carry over.
+    /// Call when a source starts playing. After a long silence, volumes go back to their
+    /// defaults (if enabled), so a loud evening does not carry over.
     pub fn playback_starting(&self) {
         let idle_since = self.idle_since.swap(0, Ordering::Relaxed);
         if restores_default_volumes(idle_since, now(), self.cfg().audio.restore_default_volumes) {
-            log::info!("playback after a long pause: restoring default output volumes");
+            log::info!("playback after a long pause: restoring default volumes");
             self.restore_default_volumes();
         }
     }
 
-    /// Call when the output becomes idle.
+    /// Call when a player becomes idle.
     pub fn playback_stopped(&self) {
-        if self.output.current() == Source::Idle {
+        if !self.players.busy() {
             self.idle_since.store(now(), Ordering::Relaxed);
         }
     }
@@ -270,7 +228,12 @@ impl App {
         if old == outputs {
             return;
         }
-        self.settings.update(|s| s.audio.outputs = outputs);
+        self.settings.update(|s| {
+            let before = players::players(&s.audio);
+            s.audio.outputs = outputs;
+            players::sanitize_groups(&mut s.audio);
+            players::follow_phones(&mut s.audio, &before);
+        });
         let new = &self.cfg().audio.outputs;
         let reopen = old.len() != new.len() || old.iter().zip(new).any(|(a, b)| !a.same_device_setup(b));
         if !reopen {
@@ -279,9 +242,7 @@ impl App {
         }
         // An output turned on or off: its HDMI port follows "Keep HDMI on".
         crate::audio::hdmi::sync(self);
-        self.outputs_gen.fetch_add(1, Ordering::Relaxed);
-        self.evict_parked(); // kept open with the old settings
-        self.update_status(|s| s.outputs.clear());
+        self.players_changed();
     }
 
     /// Turn one output on or off.
@@ -293,20 +254,64 @@ impl App {
         }
     }
 
+    /// Create or change a group. Returns its id and the groups removed for lack of outputs.
+    pub fn save_group(&self, group: Group) -> Result<(String, Vec<String>), GroupError> {
+        let mut result = Err(GroupError::NoName);
+        self.settings.update(|s| result = players::save_group(&mut s.audio, group));
+        if result.is_ok() {
+            self.players_changed();
+        }
+        result
+    }
+
+    pub fn remove_group(&self, id: &str) -> Result<(), GroupError> {
+        let mut result = Ok(());
+        self.settings.update(|s| result = players::remove_group(&mut s.audio, id));
+        if result.is_ok() {
+            self.players_changed();
+        }
+        result
+    }
+
+    /// Phones play on this player from now on. False: no such player.
+    pub fn set_phones_player(&self, id: &str) -> bool {
+        if !players::players(&self.cfg().audio).iter().any(|p| p.id == id) {
+            return false;
+        }
+        self.settings.update(|s| s.audio.phones_play_on = id.into());
+        self.players_changed();
+        true
+    }
+
+    /// Outputs moved between players: streams reopen on their player's outputs, and cards
+    /// kept open by another player are freed.
+    fn players_changed(&self) {
+        self.outputs_gen.fetch_add(1, Ordering::Relaxed);
+        self.players.evict_parked();
+        for p in players::players(&self.cfg().audio) {
+            self.players.get(&p.id).status.lock().unwrap().outputs.clear();
+        }
+        self.notify();
+    }
+
     /// Full state for the web UI and MQTT.
     pub fn snapshot(&self) -> serde_json::Value {
-        let status = self.status.lock().unwrap().clone();
         let cfg = self.cfg();
+        let phones = self.phones_player();
         serde_json::json!({
             "name": cfg.name,
             "playback": crate::audio::tv_link::playback(self),
             "volume": self.volume(),
-            "source": self.output.current(),
+            "source": phones.output.current(),
             "pairing_secs_left": self.bluetooth.pairing_secs_left(now()),
             "outputs": cfg.audio.outputs.iter().map(|o| serde_json::json!({
                 "device": o.device, "name": o.name, "enabled": o.enabled, "volume": o.volume,
+                "default_volume": o.default_volume,
             })).collect::<Vec<_>>(),
-            "status": status_json(&status, &self.bluetooth),
+            "groups": cfg.audio.groups,
+            "players": self.players_json(),
+            "phones_play_on": phones.id,
+            "status": status_json(self, &phones),
             "problems": self.problems(),
             "mqtt": { "enabled": cfg.mqtt.enabled, "broker": self.mqtt_broker.lock().unwrap().clone() },
             "password": !cfg.web.password.is_empty(),
@@ -317,22 +322,40 @@ impl App {
             },
         })
     }
+
+    /// Each player: what it is, its volume and what plays on it.
+    fn players_json(&self) -> serde_json::Value {
+        let cfg = self.cfg();
+        let all = players::players(&cfg.audio).into_iter().map(|p| {
+            let live = self.players.get(&p.id);
+            let status = live.status.lock().unwrap().clone();
+            serde_json::json!({
+                "id": p.id, "name": p.name, "group": p.group, "outputs": p.outputs,
+                "volume": players::volume(&cfg.audio, &p.id),
+                "source": live.output.current(),
+                "stream": status.stream, "network": status.network, "output_states": status.outputs,
+            })
+        });
+        all.collect::<Vec<_>>().into()
+    }
 }
 
-/// The status as the audio page reads it: the sound and the phones.
-fn status_json(status: &Status, bluetooth: &Bluetooth) -> serde_json::Value {
-    let adapter = bluetooth.adapter();
-    let devices: Vec<_> = bluetooth
+/// The status as the audio page reads it: the phones' player and the phones.
+fn status_json(app: &App, phones: &Player) -> serde_json::Value {
+    let adapter = app.bluetooth.adapter();
+    let devices: Vec<_> = app
+        .bluetooth
         .phones()
         .into_iter()
         .map(|p| serde_json::json!({ "address": p.address, "name": p.name, "connected": p.connected, "trusted": p.trusted }))
         .collect();
-    let mut json = serde_json::to_value(status).unwrap_or_default();
+    let mut json = serde_json::to_value(phones.status.lock().unwrap().clone()).unwrap_or_default();
+    json["track"] = serde_json::to_value(app.track.lock().unwrap().clone()).unwrap_or_default();
     json["bluez_ok"] = adapter.bluez.into();
     json["adapter_ok"] = adapter.ready.into();
     json["adapter_address"] = adapter.address.into();
     json["devices"] = devices.into();
-    json["active_device"] = bluetooth.active().into();
+    json["active_device"] = app.bluetooth.active().into();
     json
 }
 

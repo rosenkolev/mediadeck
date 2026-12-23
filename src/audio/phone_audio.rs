@@ -11,12 +11,14 @@ pub struct SoundForPhones(pub Arc<App>);
 
 impl PhoneAudio for SoundForPhones {
     fn play(&self, phone: &str, fd: OwnedFd, mtu: usize) -> (Stop, Option<Owner>) {
-        let (lease, previous) = self.0.output.claim(Source::Bluetooth, Some(phone.to_string()));
+        let player = self.0.phones_player();
+        let (lease, previous) = player.output.claim(Source::Bluetooth, Some(phone.to_string()));
         let stop = lease.stop.clone();
         let app = self.0.clone();
+        let phone = phone.to_string();
         let started = std::thread::Builder::new().name("bt-audio".into()).spawn(move || {
             crate::infrastructure::realtime::raise_priority();
-            crate::audio::player::run_bt_stream(app, fd, mtu, lease)
+            crate::audio::player::run_bt_stream(app, player, phone, fd, mtu, lease)
         });
         if let Err(e) = started {
             log::error!("cannot start audio thread: {e}");
@@ -25,11 +27,11 @@ impl PhoneAudio for SoundForPhones {
     }
 
     fn stop_phones(&self) {
-        self.0.output.stop_source(Source::Bluetooth);
+        self.0.players.stop_source(Source::Bluetooth);
     }
 
     fn playing(&self) -> Source {
-        self.0.output.current()
+        self.0.phones_player().output.current()
     }
 
     fn volume(&self) -> u8 {
@@ -41,11 +43,11 @@ impl PhoneAudio for SoundForPhones {
     }
 
     fn track(&self) -> Track {
-        self.0.status.lock().unwrap().track.clone()
+        self.0.track.lock().unwrap().clone()
     }
 
     fn set_track(&self, track: Track) {
-        self.0.update_status(|s| s.track = track);
+        self.0.set_track(track);
     }
 
     fn report(&self, problem: Problem) {

@@ -42,7 +42,8 @@ web, MQTT                  who has the picture?   ->   player -> HDMI
   the one image: nothing to install on the host, about 100 MB more.
 - **Modules** run as tasks. The release build changes from `panic = "abort"` to `unwind`, so a
   failed module can be restarted alone.
-- **`peerlink` over MQTT stays** for a speaker on one board and a TV on another.
+- **TV control is for this board's HDMI ports only** ([ADR 0002](adr/0002-tv-control-on-this-board-only.md)).
+  Each port keeps its MQTT command topic for Home Assistant and scripts.
 
 ### Audio groups
 
@@ -65,8 +66,7 @@ music on the speakers run at the same time.
   its Home Assistant player stays the same.
 - **Video** is not grouped: the picture shows on the one output set to Video & Audio.
 
-Today one source plays on one `OutputGroup` with all enabled outputs. The core must run several
-`OutputGroup`s, each with its own source.
+Words for these are in the [glossary](../GLOSSARY.md).
 
 ### Rules
 
@@ -165,6 +165,11 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 - The link between the sound and the TV is direct calls through `TvPorts`, not MQTT
   ([ADR 0002](adr/0002-tv-control-on-this-board-only.md)).
 - `tests/app.rs` runs the whole program without hardware and uses it through the web API.
+- **Audio groups, without the page yet.** The rules are in `domain/players.rs`. Each player has its own
+  sound owner, status and open outputs (`audio/players.rs`), and its own DLNA renderer. The main volume
+  of older settings files becomes a group of the outputs that were on. Phones, the TV link and the old
+  page's volume use the player that phones play on. MQTT has a volume per group. The web API has
+  `/api/groups`, `/api/players/{id}/volume` and `/api/phones/player`.
 
 Still open:
 
@@ -175,6 +180,11 @@ Still open:
 - **`audio` and `cec` still share large state structs.** They split into handles with the audio
   groups (phase 1), when the sound part gets its new shape anyway.
 - **Fake BlueZ, ALSA and CEC adapters** for whole-app tests with phones and a TV.
+- **The new page** from the mockup, with Groups, the group dialog and "Phones play on".
+- **The TV and receiver of each player.** TV volume keys and the TV rules still act on the player
+  that phones play on, not on the player of that HDMI port.
+- **A removed player's renderer** is not announced as gone over SSDP; controllers forget it
+  after 30 minutes.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with
 one handle and black-box tests, and hardware behind real and fake adapters.

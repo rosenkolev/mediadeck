@@ -3,6 +3,7 @@
 use crate::application::bluetooth::Command;
 use crate::audio::app::{App, Source, Stream};
 use crate::audio::group::OutputGroup;
+use crate::audio::players::Player;
 use crate::bluetooth::sbc;
 use crate::domain::playback::{phone_to_resume, Owner, Sound};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -33,7 +34,12 @@ impl Lease {
 impl OutputArbiter {
     /// Take the output. Stops the current owner and reports who it was.
     pub fn claim(&self, source: Source, device: Option<String>) -> (Lease, Option<Owner>) {
-        let stop = Arc::new(AtomicBool::new(false));
+        self.claim_with(source, device, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Take the output with a stop flag the source already has: a stream that moves to
+    /// another player stays stoppable through the same flag.
+    pub fn claim_with(&self, source: Source, device: Option<String>, stop: Arc<AtomicBool>) -> (Lease, Option<Owner>) {
         let mut state = self.state.lock().unwrap();
         let (id, previous) = state.0.claim(source, device);
         if let Some(old) = state.1.replace(stop.clone()) {
@@ -65,8 +71,29 @@ impl OutputArbiter {
     }
 }
 
+/// The player phones play on changed while a phone plays: the stream moves there.
+fn follow_phones(app: &App, player: &mut Arc<Player>, lease: &mut Lease, phone: &str) {
+    let now = app.phones_player();
+    if now.id == player.id {
+        return;
+    }
+    log::info!("phones play on {} now", if now.id.is_empty() { "nothing" } else { &now.id });
+    player.output.release(lease);
+    app.update_status(player, |s| s.stream = None);
+    let (moved, _) = now.output.claim_with(Source::Bluetooth, Some(phone.to_string()), lease.stop.clone());
+    *lease = moved;
+    *player = now;
+}
+
 /// Bluetooth A2DP stream: RTP/SBC packets from the transport fd to ALSA.
-pub fn run_bt_stream(app: Arc<App>, fd: OwnedFd, read_mtu: usize, lease: Lease) {
+pub fn run_bt_stream(
+    app: Arc<App>,
+    mut player: Arc<Player>,
+    phone: String,
+    fd: OwnedFd,
+    read_mtu: usize,
+    mut lease: Lease,
+) {
     app.playback_starting();
     let mut dec = sbc::Decoder::new();
     let mut out: Option<OutputGroup> = None;
@@ -138,13 +165,15 @@ pub fn run_bt_stream(app: Arc<App>, fd: OwnedFd, read_mtu: usize, lease: Lease) 
             if let Some(old) = out.take() {
                 old.close(false);
             }
+            follow_phones(&app, &mut player, &mut lease, &phone);
             let cfg = app.cfg();
             log::info!("bluetooth stream: SBC {rate} Hz, {ch} ch, bitpool {}", dec.bitpool());
             let bitpool = dec.bitpool();
-            app.update_status(|s| {
+            app.update_status(&player, |s| {
                 s.stream = Some(Stream { codec: "SBC".into(), sample_rate: rate, channels: ch, bitpool })
             });
-            out = Some(OutputGroup::open(&app, &cfg.audio.outputs, rate, ch, cfg.audio.latency_ms, &lease.stop));
+            let outputs = app.player_outputs(&player.id);
+            out = Some(OutputGroup::open(&app, &player, &outputs, rate, ch, cfg.audio.latency_ms, &lease.stop));
             out_gen = gen;
         }
         if let Some(o) = &out {
@@ -157,11 +186,11 @@ pub fn run_bt_stream(app: Arc<App>, fd: OwnedFd, read_mtu: usize, lease: Lease) 
         if !preempted {
             o.drain_rings();
         }
-        app.park_outputs(o);
+        player.park_outputs(o);
     }
-    app.output.release(&lease);
+    player.output.release(&lease);
     app.playback_stopped();
-    app.update_status(|s| s.stream = None);
+    app.update_status(&player, |s| s.stream = None);
     log::info!("bluetooth stream ended");
 }
 
@@ -225,22 +254,23 @@ pub struct NetState {
 }
 
 /// Network playback (DLNA / Home Assistant / Music Assistant): HTTP URL → decode → ALSA.
-pub fn run_network(app: Arc<App>, uri: String, net: Arc<NetState>, lease: Lease) {
+pub fn run_network(app: Arc<App>, player: Arc<Player>, uri: String, lease: Lease) {
+    let net = player.net.clone();
     app.playback_starting();
     net.playing.store(true, Ordering::Relaxed);
     net.position_ms.store(0, Ordering::Relaxed);
     net.duration_ms.store(0, Ordering::Relaxed);
-    if let Err(e) = play_url(&app, &uri, &net, &lease) {
+    if let Err(e) = play_url(&app, &player, &uri, &net, &lease) {
         log::warn!("network playback failed: {e}");
     }
-    app.output.release(&lease);
+    player.output.release(&lease);
     app.playback_stopped();
-    if app.output.current() == Source::Network {
+    if player.output.current() == Source::Network {
         return; // replaced by the next URI; that stream owns the state now
     }
     net.playing.store(false, Ordering::Relaxed);
     net.paused.store(false, Ordering::Relaxed);
-    app.update_status(|s| {
+    app.update_status(&player, |s| {
         s.stream = None;
         if let Some(n) = s.network.as_mut() {
             n.state = "STOPPED".into();
@@ -249,15 +279,15 @@ pub fn run_network(app: Arc<App>, uri: String, net: Arc<NetState>, lease: Lease)
     // Give the phone back its music after a short pause, unless a controller queues the
     // next track meanwhile or the phone itself took the output.
     std::thread::sleep(Duration::from_secs(3));
-    if app.output.current() != Source::Network {
+    if player.output.current() != Source::Network {
         let waiting = net.resume.lock().unwrap().take();
-        if let Some(phone) = phone_to_resume(app.output.current(), waiting) {
+        if let Some(phone) = phone_to_resume(player.output.current(), waiting) {
             app.bluetooth.send(Command::Resume(phone));
         }
     }
 }
 
-fn play_url(app: &Arc<App>, uri: &str, net: &NetState, lease: &Lease) -> Result<(), String> {
+fn play_url(app: &Arc<App>, player: &Arc<Player>, uri: &str, net: &NetState, lease: &Lease) -> Result<(), String> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
     use symphonia::core::formats::FormatOptions;
@@ -357,10 +387,11 @@ fn play_url(app: &Arc<App>, uri: &str, net: &NetState, lease: &Lease) -> Result<
                 old.close(false);
             }
             let cfg = app.cfg();
-            app.update_status(|s| {
+            app.update_status(player, |s| {
                 s.stream = Some(Stream { codec: codec_name.clone(), sample_rate: spec.rate, channels: ch, bitpool: 0 })
             });
-            out = Some(OutputGroup::open(app, &cfg.audio.outputs, spec.rate, ch, cfg.audio.latency_ms, &lease.stop));
+            let outputs = app.player_outputs(&player.id);
+            out = Some(OutputGroup::open(app, player, &outputs, spec.rate, ch, cfg.audio.latency_ms, &lease.stop));
             out_gen = gen;
         }
         let o = out.as_ref().unwrap();
@@ -379,7 +410,7 @@ fn play_url(app: &Arc<App>, uri: &str, net: &NetState, lease: &Lease) -> Result<
         if !lease.stopped() {
             o.drain_rings();
         }
-        app.park_outputs(o);
+        player.park_outputs(o);
     }
     result
 }

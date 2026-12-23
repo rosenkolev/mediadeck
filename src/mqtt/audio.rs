@@ -3,6 +3,7 @@
 use crate::application::bluetooth::Command;
 use crate::audio::app::App;
 use crate::checks::Level;
+use crate::domain::players::output_id;
 use rumqttc::{AsyncClient, Event, Packet, QoS};
 use serde_json::json;
 use std::sync::Arc;
@@ -78,6 +79,14 @@ pub async fn run(app: Arc<App>) {
                     }
                     continue;
                 }
+                if let Some(id) = cmd.strip_prefix("group_volume/") {
+                    if let Ok(v) = payload.parse::<f32>() {
+                        if v.is_finite() {
+                            app.set_player_volume(id, v.clamp(0.0, 100.0).round() as u8, false);
+                        }
+                    }
+                    continue;
+                }
                 if let Some(id) = cmd.strip_prefix("output/") {
                     let device =
                         app.cfg().audio.outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
@@ -125,7 +134,9 @@ pub async fn run(app: Arc<App>) {
 }
 
 fn state_json(app: &App) -> String {
-    let st = app.status.lock().unwrap().clone();
+    let player = app.phones_player();
+    let st = player.status.lock().unwrap().clone();
+    let phone_track = app.track.lock().unwrap().clone();
     let phones = app.bluetooth.phones();
     let active = app.bluetooth.active();
     let phone = phones
@@ -134,13 +145,13 @@ fn state_json(app: &App) -> String {
         .or_else(|| phones.iter().find(|p| p.connected))
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "none".into());
-    let track = match app.output.current() {
+    let track = match player.output.current() {
         crate::audio::app::Source::Network => st.network.map(|n| n.title).unwrap_or_default(),
-        _ if !st.track.title.is_empty() => {
-            if st.track.artist.is_empty() {
-                st.track.title
+        _ if !phone_track.title.is_empty() => {
+            if phone_track.artist.is_empty() {
+                phone_track.title
             } else {
-                format!("{} — {}", st.track.artist, st.track.title)
+                format!("{} — {}", phone_track.artist, phone_track.title)
             }
         }
         _ => String::new(),
@@ -154,6 +165,8 @@ fn state_json(app: &App) -> String {
         .collect();
     let output_volumes: serde_json::Map<String, serde_json::Value> =
         app.cfg().audio.outputs.iter().map(|o| (output_id(&o.device), json!(o.volume))).collect();
+    let group_volumes: serde_json::Map<String, serde_json::Value> =
+        app.cfg().audio.groups.iter().map(|g| (g.id.clone(), json!(g.volume))).collect();
     // Problems that need the user (info-level hints stay in the web UI).
     let problems: Vec<String> =
         app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
@@ -161,13 +174,14 @@ fn state_json(app: &App) -> String {
         "problem": problems.first().cloned().unwrap_or_else(|| "none".into()),
         "problems": problems,
         "volume": app.volume(),
-        "source": app.output.current(),
+        "source": player.output.current(),
         "playback": crate::audio::tv_link::playback(app),
         "phone": phone,
         "track": track,
         "pairing": app.bluetooth.pairing_open(crate::audio::app::now()),
         "outputs": outputs,
         "output_volumes": output_volumes,
+        "group_volumes": group_volumes,
     })
     .to_string()
 }
@@ -200,11 +214,6 @@ const REMOVED: [(&str, &str); 19] = [
     ("number", "setting_pairing_window_secs"),
     ("number", "setting_latency_ms"),
 ];
-
-/// MQTT-safe id for an ALSA device name.
-fn output_id(device: &str) -> String {
-    device.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect()
-}
 
 async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: &str, base: &str) {
     let name = app.cfg().name.clone();
@@ -322,6 +331,11 @@ async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: 
         e["availability_mode"] = json!("all");
         numbers.push((format!("output_volume_{id}"), e));
     }
+    numbers.extend(group_volume_entities(app, &common, base, &state));
+    for id in gone_groups(app) {
+        let topic = format!("{prefix}/number/{node}/group_volume_{id}/config");
+        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
+    }
     for (id, payload) in numbers {
         let topic = format!("{prefix}/number/{node}/{id}/config");
         let _ = client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
@@ -335,4 +349,38 @@ async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: 
         let topic = format!("{prefix}/switch/{node}/{id}/config");
         let _ = client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
     }
+}
+
+/// Groups announced to Home Assistant, to remove the entities of a removed group.
+static ANNOUNCED_GROUPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Groups announced before that are gone now; remembers the groups there are now.
+fn gone_groups(app: &App) -> Vec<String> {
+    let now: Vec<String> = app.cfg().audio.groups.iter().map(|g| g.id.clone()).collect();
+    let before = std::mem::replace(&mut *ANNOUNCED_GROUPS.lock().unwrap(), now.clone());
+    before.into_iter().filter(|id| !now.contains(id)).collect()
+}
+
+/// One volume per group. An output's own volume is its level in the group.
+fn group_volume_entities(
+    app: &App,
+    common: &dyn Fn(&str, &str) -> serde_json::Value,
+    base: &str,
+    state: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let groups = app.cfg().audio.groups.clone();
+    groups
+        .into_iter()
+        .map(|g| {
+            let id = format!("group_volume_{}", g.id);
+            let mut e = common(&id, &format!("Volume {}", g.name));
+            e["command_topic"] = json!(format!("{base}/cmd/group_volume/{}", g.id));
+            e["state_topic"] = json!(state);
+            e["value_template"] = json!(format!("{{{{ value_json.group_volumes['{}'] | default(0) }}}}", g.id));
+            e["min"] = json!(0);
+            e["max"] = json!(100);
+            e["icon"] = json!("mdi:speaker-multiple");
+            (id, e)
+        })
+        .collect()
 }

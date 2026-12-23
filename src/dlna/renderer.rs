@@ -1,17 +1,20 @@
 //! Minimal UPnP/DLNA MediaRenderer so Home Assistant (dlna_dmr) and Music Assistant
-//! can play to the speaker. Events are not supported: SUBSCRIBE is rejected and
+//! can play here: one renderer per player. Events are not supported: SUBSCRIBE is rejected and
 //! controllers fall back to polling.
 
 use crate::application::bluetooth::Command;
 use crate::audio::app::{App, NetworkPlayback, Source};
-use crate::audio::player::{run_network, NetState};
+use crate::audio::player::run_network;
+use crate::audio::players::Player;
 use crate::domain::playback::{network_takes_over, Takeover};
+use crate::domain::players;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::Router;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -24,8 +27,65 @@ http-get:*:audio/ogg:*,http-get:*:audio/wav:*,http-get:*:audio/x-wav:*,http-get:
 
 pub struct Dlna {
     app: Arc<App>,
-    net: Arc<NetState>,
+    player: Arc<Player>,
     media: Mutex<Media>,
+}
+
+/// The renderers of the players there are now.
+pub struct Renderers {
+    app: Arc<App>,
+    all: Mutex<HashMap<String, Arc<Dlna>>>,
+}
+
+impl Renderers {
+    fn get(&self, player: &str) -> Option<Arc<Dlna>> {
+        if !players::players(&self.app.cfg().audio).iter().any(|p| p.id == player) {
+            return None;
+        }
+        let mut all = self.all.lock().unwrap();
+        let make = || {
+            let player = self.app.players.get(player);
+            Arc::new(Dlna { app: self.app.clone(), player, media: Mutex::new(Media::default()) })
+        };
+        Some(all.entry(player.to_string()).or_insert_with(make).clone())
+    }
+}
+
+/// The renderer's UPnP id. The main group, or the first output before there were groups,
+/// keeps the installation's id, so Home Assistant keeps its media player.
+pub fn udn(app: &App, player: &str) -> String {
+    let audio = &app.cfg().audio;
+    let main = audio.groups.iter().any(|g| g.id == players::MAIN_GROUP);
+    let first = audio.outputs.first().map(|o| players::output_id(&o.device));
+    let keeps_id = player == players::MAIN_GROUP || (!main && first.as_deref() == Some(player));
+    if keeps_id {
+        return format!("uuid:{}", app.uid);
+    }
+    derived_udn(&app.uid, player)
+}
+
+/// FNV-1a, 64 bits: a small stable hash.
+const FNV_OFFSET: u64 = 14_695_981_039_346_656_037;
+const FNV_PRIME: u64 = 1_099_511_628_211;
+/// The last part of a UUID: 12 hex digits, after 24 characters.
+const UUID_NODE_BITS: u32 = 48;
+const UUID_NODE_START: usize = 24;
+
+/// A stable id of the same form as the installation's, made from it and the player id.
+fn derived_udn(uid: &str, player: &str) -> String {
+    let hash = format!("{uid}/{player}").bytes().fold(FNV_OFFSET, |h, b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME));
+    let prefix = uid.get(..UUID_NODE_START).unwrap_or("00000000-0000-4000-8000-");
+    format!("uuid:{prefix}{:012x}", hash & ((1 << UUID_NODE_BITS) - 1))
+}
+
+/// The name controllers show: the board's name while there is one player.
+fn friendly_name(app: &App, player: &str) -> String {
+    let cfg = app.cfg();
+    let all = players::players(&cfg.audio);
+    match all.iter().find(|p| p.id == player) {
+        Some(p) if all.len() > 1 => p.name.clone(),
+        _ => cfg.name.clone(),
+    }
 }
 
 #[derive(Default, Clone)]
@@ -37,23 +97,24 @@ struct Media {
 }
 
 pub fn router(app: Arc<App>) -> Router {
-    let dlna = Arc::new(Dlna { app, net: Arc::new(NetState::default()), media: Mutex::new(Media::default()) });
+    let renderers = Arc::new(Renderers { app, all: Mutex::new(HashMap::new()) });
     Router::new()
-        .route("/dlna/description.xml", get(description))
-        .route("/dlna/{scpd}", get(scpd))
-        .route("/dlna/control/{svc}", post(control))
-        .route("/dlna/event/{svc}", any(|| async { StatusCode::NOT_IMPLEMENTED }))
-        .with_state(dlna)
+        .route("/dlna/{player}/description.xml", get(description))
+        .route("/dlna/{player}/{scpd}", get(scpd))
+        .route("/dlna/{player}/control/{svc}", post(control))
+        .route("/dlna/{player}/event/{svc}", any(|| async { StatusCode::NOT_IMPLEMENTED }))
+        .with_state(renderers)
 }
 
-async fn description(State(d): State<Arc<Dlna>>) -> Response {
-    let name = xml_escape(&d.app.cfg().name);
-    let uid = &d.app.uid;
+async fn description(State(r): State<Arc<Renderers>>, Path(player): Path<String>) -> Response {
+    let Some(d) = r.get(&player) else { return StatusCode::NOT_FOUND.into_response() };
+    let name = xml_escape(&friendly_name(&d.app, &player));
+    let udn = udn(&d.app, &player);
     let svc = |ty: &str, id: &str| {
         format!(
             "<service><serviceType>{ty}</serviceType><serviceId>urn:upnp-org:serviceId:{id}</serviceId>\
-<SCPDURL>/dlna/{id}.xml</SCPDURL><controlURL>/dlna/control/{id}</controlURL>\
-<eventSubURL>/dlna/event/{id}</eventSubURL></service>"
+<SCPDURL>/dlna/{player}/{id}.xml</SCPDURL><controlURL>/dlna/{player}/control/{id}</controlURL>\
+<eventSubURL>/dlna/{player}/event/{id}</eventSubURL></service>"
         )
     };
     let body = format!(
@@ -63,7 +124,7 @@ async fn description(State(d): State<Arc<Dlna>>) -> Response {
 <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>\
 <friendlyName>{name}</friendlyName><manufacturer>MediaDeck</manufacturer>\
 <modelName>Bluetooth to Speaker</modelName><modelNumber>{ver}</modelNumber>\
-<dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC><UDN>uuid:{uid}</UDN><serviceList>{a}{r}{c}</serviceList>\
+<dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC><UDN>{udn}</UDN><serviceList>{a}{r}{c}</serviceList>\
 </device></root>",
         ver = crate::VERSION,
         a = svc(AVT, "AVTransport"),
@@ -73,7 +134,7 @@ async fn description(State(d): State<Arc<Dlna>>) -> Response {
     xml(body)
 }
 
-async fn scpd(Path(file): Path<String>) -> Response {
+async fn scpd(Path((_, file)): Path<(String, String)>) -> Response {
     match file.as_str() {
         "AVTransport.xml" => xml(scpd_avtransport()),
         "RenderingControl.xml" => xml(scpd_rendering()),
@@ -82,7 +143,13 @@ async fn scpd(Path(file): Path<String>) -> Response {
     }
 }
 
-async fn control(State(d): State<Arc<Dlna>>, Path(svc): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+async fn control(
+    State(r): State<Arc<Renderers>>,
+    Path((player, svc)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(d) = r.get(&player) else { return StatusCode::NOT_FOUND.into_response() };
     let body = String::from_utf8_lossy(&body);
     let action = headers
         .get("soapaction")
@@ -123,8 +190,8 @@ type ActionResult = Result<Vec<(&'static str, String)>, (u32, &'static str)>;
 
 impl Dlna {
     fn transport_state(&self) -> &'static str {
-        let playing = self.net.playing.load(Ordering::Relaxed);
-        if playing && self.net.paused.load(Ordering::Relaxed) {
+        let playing = self.player.net.playing.load(Ordering::Relaxed);
+        if playing && self.player.net.paused.load(Ordering::Relaxed) {
             "PAUSED_PLAYBACK"
         } else if playing {
             "PLAYING"
@@ -144,7 +211,7 @@ impl Dlna {
                 }
                 let meta = arg(body, "CurrentURIMetaData").unwrap_or_default();
                 let title = didl_title(&meta).unwrap_or_default();
-                let was_playing = self.net.playing.load(Ordering::Relaxed);
+                let was_playing = self.player.net.playing.load(Ordering::Relaxed);
                 {
                     let mut m = self.media.lock().unwrap();
                     m.uri = uri.clone();
@@ -153,7 +220,7 @@ impl Dlna {
                 }
                 // Shown in the web UI without the query string, which may hold an access token.
                 let shown = uri.split('?').next().unwrap_or_default().to_string();
-                self.app.update_status(|s| {
+                self.app.update_status(&self.player, |s| {
                     s.network = Some(NetworkPlayback { uri: shown, title, state: "STOPPED".into() })
                 });
                 // Controllers expect a playing renderer to switch to the new URI at once.
@@ -163,8 +230,8 @@ impl Dlna {
                 Ok(vec![])
             }
             "Play" => {
-                if self.net.playing.load(Ordering::Relaxed) {
-                    self.net.paused.store(false, Ordering::Relaxed);
+                if self.player.net.playing.load(Ordering::Relaxed) {
+                    self.player.net.paused.store(false, Ordering::Relaxed);
                     self.set_state("PLAYING");
                 } else if self.media.lock().unwrap().uri.is_empty() {
                     return Err((701, "Transition not available"));
@@ -174,12 +241,12 @@ impl Dlna {
                 Ok(vec![])
             }
             "Pause" => {
-                self.net.paused.store(true, Ordering::Relaxed);
+                self.player.net.paused.store(true, Ordering::Relaxed);
                 self.set_state("PAUSED_PLAYBACK");
                 Ok(vec![])
             }
             "Stop" => {
-                self.app.output.stop_source(Source::Network);
+                self.player.output.stop_source(Source::Network);
                 self.set_state("STOPPED");
                 Ok(vec![])
             }
@@ -190,8 +257,8 @@ impl Dlna {
             ]),
             "GetPositionInfo" => {
                 let m = self.media.lock().unwrap().clone();
-                let dur = hms(self.net.duration_ms.load(Ordering::Relaxed));
-                let pos = hms(self.net.position_ms.load(Ordering::Relaxed));
+                let dur = hms(self.player.net.duration_ms.load(Ordering::Relaxed));
+                let pos = hms(self.player.net.position_ms.load(Ordering::Relaxed));
                 Ok(vec![
                     ("Track", if m.uri.is_empty() { "0" } else { "1" }.into()),
                     ("TrackDuration", dur),
@@ -207,7 +274,7 @@ impl Dlna {
                 let m = self.media.lock().unwrap().clone();
                 Ok(vec![
                     ("NrTracks", if m.uri.is_empty() { "0" } else { "1" }.into()),
-                    ("MediaDuration", hms(self.net.duration_ms.load(Ordering::Relaxed))),
+                    ("MediaDuration", hms(self.player.net.duration_ms.load(Ordering::Relaxed))),
                     ("CurrentURI", m.uri),
                     ("CurrentURIMetaData", m.meta),
                     ("NextURI", String::new()),
@@ -240,11 +307,11 @@ impl Dlna {
 
     fn rendering(&self, action: &str, body: &str) -> ActionResult {
         match action {
-            "GetVolume" => Ok(vec![("CurrentVolume", self.app.volume().to_string())]),
+            "GetVolume" => Ok(vec![("CurrentVolume", self.volume().to_string())]),
             "SetVolume" => {
                 let v: u8 = arg(body, "DesiredVolume").and_then(|v| v.parse().ok()).ok_or((402, "Invalid Args"))?;
                 self.media.lock().unwrap().muted_volume = None;
-                self.app.set_volume(v.min(100), false);
+                self.set_volume(v.min(100));
                 Ok(vec![])
             }
             "GetMute" => {
@@ -255,11 +322,11 @@ impl Dlna {
                 let want = matches!(arg(body, "DesiredMute").as_deref(), Some("1") | Some("true") | Some("True"));
                 let mut m = self.media.lock().unwrap();
                 if want && m.muted_volume.is_none() {
-                    m.muted_volume = Some(self.app.volume());
-                    self.app.set_volume(0, false);
+                    m.muted_volume = Some(self.volume());
+                    self.set_volume(0);
                 } else if !want {
                     if let Some(v) = m.muted_volume.take() {
-                        self.app.set_volume(v, false);
+                        self.set_volume(v);
                     }
                 }
                 Ok(vec![])
@@ -287,8 +354,16 @@ impl Dlna {
         }
     }
 
+    fn volume(&self) -> u8 {
+        players::volume(&self.app.cfg().audio, &self.player.id).unwrap_or_default()
+    }
+
+    fn set_volume(&self, v: u8) {
+        self.app.set_player_volume(&self.player.id, v, false);
+    }
+
     fn set_state(&self, state: &str) {
-        self.app.update_status(|s| {
+        self.app.update_status(&self.player, |s| {
             if let Some(n) = s.network.as_mut() {
                 n.state = state.into();
             }
@@ -298,24 +373,24 @@ impl Dlna {
     /// Start playing the current URI, taking the output from Bluetooth if needed.
     fn start(self: &Arc<Self>) {
         let uri = self.media.lock().unwrap().uri.clone();
-        let (lease, prev) = self.app.output.claim(Source::Network, None);
+        let (lease, prev) = self.player.output.claim(Source::Network, None);
         let resume_bluetooth = self.app.cfg().audio.resume_bluetooth;
         if let Takeover::PausePhone { phone, resume } = network_takes_over(prev.as_ref(), resume_bluetooth) {
             self.app.bluetooth.send(Command::Preempted(phone.clone()));
             if resume {
-                *self.net.resume.lock().unwrap() = Some(phone);
+                *self.player.net.resume.lock().unwrap() = Some(phone);
             }
         }
-        self.net.paused.store(false, Ordering::Relaxed);
+        self.player.net.paused.store(false, Ordering::Relaxed);
         // Mark playing now so polling controllers see PLAYING right away.
-        self.net.playing.store(true, Ordering::Relaxed);
+        self.player.net.playing.store(true, Ordering::Relaxed);
         self.set_state("PLAYING");
-        let app = self.app.clone();
-        let net = self.net.clone();
+        let (app, player) = (self.app.clone(), self.player.clone());
         // Only the host: media URLs of Home Assistant carry signed access tokens.
         log::info!("dlna play from {}", uri.split('/').nth(2).unwrap_or("?"));
         // Normal priority: HTTP and decoding may burst; only the output writers are real-time.
-        let res = std::thread::Builder::new().name("net-audio".into()).spawn(move || run_network(app, uri, net, lease));
+        let res =
+            std::thread::Builder::new().name("net-audio".into()).spawn(move || run_network(app, player, uri, lease));
         if let Err(e) = res {
             log::error!("cannot start network audio thread: {e}");
         }
@@ -655,6 +730,16 @@ mod tests {
         let meta = arg(body, "CurrentURIMetaData").unwrap();
         assert_eq!(didl_title(&meta).as_deref(), Some("Rock & Roll"));
         assert_eq!(arg("<a><DesiredMute/></a>", "DesiredMute").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_derived_id_is_stable_and_differs_per_player() {
+        let uid = "12345678-9abc-4def-8123-456789abcdef";
+        let a = derived_udn(uid, "g1");
+        assert_eq!(a, derived_udn(uid, "g1"));
+        assert_ne!(a, derived_udn(uid, "g2"));
+        assert_eq!(a.len(), "uuid:".len() + uid.len());
+        assert!(a.starts_with("uuid:12345678-9abc-4def-8123-"));
     }
 
     #[test]

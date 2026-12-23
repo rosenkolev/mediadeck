@@ -15,6 +15,7 @@
 
 use crate::audio::app::{App, OutputStatus};
 use crate::audio::output::{to_s32, volume_db, HdmiLink, HwVolume, Output, MIN_DB};
+use crate::audio::players::Player;
 use crate::checks::{Level, Problem};
 use crate::domain::settings::Output as OutputCfg;
 use std::collections::VecDeque;
@@ -85,6 +86,7 @@ impl OutputGroup {
     /// Open the enabled outputs, or take over the parked ones when they match.
     pub fn open(
         app: &Arc<App>,
+        player: &Arc<Player>,
         outputs: &[OutputCfg],
         rate: u32,
         channels: u32,
@@ -92,14 +94,14 @@ impl OutputGroup {
         source_stop: &Arc<AtomicBool>,
     ) -> OutputGroup {
         let gen = app.outputs_gen.load(Ordering::Relaxed);
-        if let Some(g) = app.take_parked(rate, channels, gen, latency_ms) {
+        if let Some(g) = player.take_parked(rate, channels, gen, latency_ms) {
             if g.adopt(source_stop) {
                 return g;
             }
             g.close(false);
         }
         // Different format or outputs: free the cards for the new group.
-        app.evict_parked();
+        player.evict_parked();
 
         let enabled: Vec<OutputCfg> = outputs.iter().filter(|o| o.enabled).cloned().collect();
         let max_delay = enabled.iter().map(|o| o.delay_ms).max().unwrap_or(0) as usize;
@@ -117,12 +119,12 @@ impl OutputGroup {
                     ctl: Mutex::new(Ctl { source_stop: source_stop.clone(), parked: false, gone: false }),
                 });
                 let r = ring.clone();
-                let app = app.clone();
+                let (app, player) = (app.clone(), player.clone());
                 let handle = std::thread::Builder::new()
                     .name(format!("out-{idx}"))
                     .spawn(move || {
                         crate::infrastructure::realtime::raise_priority();
-                        writer(app, o, r, rate, channels, latency_ms)
+                        writer(app, player, o, r, rate, channels, latency_ms)
                     })
                     .ok();
                 Writer { ring, handle }
@@ -252,8 +254,8 @@ impl Drop for OutputGroup {
     }
 }
 
-fn set_output_status(app: &App, device: &str, state: &str) {
-    app.update_status(|s| {
+fn set_output_status(app: &App, player: &Player, device: &str, state: &str) {
+    app.update_status(player, |s| {
         if let Some(o) = s.outputs.iter_mut().find(|o| o.device == device) {
             o.state = state.into();
         } else {
@@ -379,7 +381,15 @@ fn fade_out_ring(ring: &Ring, ch: usize, frames: usize) {
     }
 }
 
-fn writer(app: Arc<App>, cfg: OutputCfg, ring: Arc<Ring>, rate: u32, channels: u32, latency_ms: u32) {
+fn writer(
+    app: Arc<App>,
+    player: Arc<Player>,
+    cfg: OutputCfg,
+    ring: Arc<Ring>,
+    rate: u32,
+    channels: u32,
+    latency_ms: u32,
+) {
     let ch = channels as usize;
     let period = (rate as usize * latency_ms as usize / 4000).max(64); // frames
                                                                        // Frames queued (ring + ALSA) we aim for: buffer plus this output's delay.
@@ -422,7 +432,7 @@ fn writer(app: Arc<App>, cfg: OutputCfg, ring: Arc<Ring>, rate: u32, channels: u
     let status = |shown: &mut String, state: &str| {
         if shown != state {
             *shown = state.to_string();
-            set_output_status(&app, &cfg.device, state);
+            set_output_status(&app, &player, &cfg.device, state);
         }
     };
 
@@ -504,7 +514,7 @@ fn writer(app: Arc<App>, cfg: OutputCfg, ring: Arc<Ring>, rate: u32, channels: u
                         // outputs kept open for a stream of another format.
                         log::debug!("output {} not ready yet: {e}", cfg.device);
                         if !ring.source().1 {
-                            app.evict_parked();
+                            app.players.evict_parked();
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
@@ -590,8 +600,8 @@ fn writer(app: Arc<App>, cfg: OutputCfg, ring: Arc<Ring>, rate: u32, channels: u
             chunk.extend(last); // repeat one frame
         }
 
-        // Volume: master × this output. Hardware mixer first, the rest in software.
-        let vols = (app.volume(), app.output_volume(&cfg.device));
+        // Volume: the player's × this output's level. Hardware mixer first, the rest in software.
+        let vols = crate::domain::players::gain(&app.cfg().audio, &cfg.device);
         if vols != last_vols {
             last_vols = vols;
             let db = match (volume_db(vols.0), volume_db(vols.1)) {

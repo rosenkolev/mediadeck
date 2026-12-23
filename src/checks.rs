@@ -2,7 +2,7 @@
 //! the log and Home Assistant (MQTT). The app never changes the host itself: it only reads
 //! (as a normal user, through D-Bus) and tells the user what to run.
 
-use crate::audio::app::{App, Source};
+use crate::audio::app::App;
 use crate::privilege::{Privilege, RootReason};
 use std::collections::HashMap;
 use std::path::Path;
@@ -419,7 +419,7 @@ fn check_sound(app: &App, full: bool) {
 
     // Try each enabled output while nothing plays (our own stream, or an output kept open
     // between songs, would hold it).
-    if app.output.current() != Source::Idle || app.outputs_parked() {
+    if app.players.busy() || app.players.any_parked() {
         return;
     }
     let outputs = app.cfg().audio.outputs.clone();

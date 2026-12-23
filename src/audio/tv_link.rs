@@ -208,8 +208,9 @@ pub fn node(app: &App) -> String {
 
 /// idle, playing or paused. A paused DLNA stream keeps the output but counts as paused.
 pub fn playback(app: &App) -> &'static str {
-    let source = app.output.current();
-    let st = app.status.lock().unwrap();
+    let player = app.phones_player();
+    let source = player.output.current();
+    let st = player.status.lock().unwrap();
     if source == Source::Network {
         let paused = st.network.as_ref().is_some_and(|n| n.state == "PAUSED_PLAYBACK");
         return if paused { "paused" } else { "playing" };
@@ -217,7 +218,7 @@ pub fn playback(app: &App) -> &'static str {
     if source != Source::Idle {
         return "playing";
     }
-    if st.track.status == "paused" && phone_connected(app) {
+    if app.track.lock().unwrap().status == "paused" && phone_connected(app) {
         "paused"
     } else {
         "idle"
@@ -258,7 +259,7 @@ fn on_event(app: &App, gateway: &str, e: &Event) {
         link.remote_keys.as_ref().map(|r| r.keys.clone()).unwrap_or_else(|| AUTO_KEYS.map(String::from).to_vec());
     let wanted = link.remote_device() == Some(device.as_str()) && keys.contains(key);
     // Media keys reach the phone; DLNA playback has its own controller.
-    if !wanted || playback(app) == "idle" || app.output.current() == Source::Network {
+    if !wanted || playback(app) == "idle" || app.phones_player().output.current() == Source::Network {
         return;
     }
     let action = match key.as_str() {
@@ -289,7 +290,7 @@ pub async fn run(app: Arc<App>) {
         if rx.changed().await.is_err() {
             return;
         }
-        let (playback, phone, source) = (playback(&app), phone_connected(&app), app.output.current());
+        let (playback, phone, source) = (playback(&app), phone_connected(&app), app.phones_player().output.current());
         if source != Source::Idle {
             last_source = source;
         }

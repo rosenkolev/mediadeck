@@ -137,8 +137,8 @@ fn main() {
             _ = term.recv() => {}
         }
         log::info!("stopping");
-        app.output.stop_source(audio::app::Source::Bluetooth);
-        app.output.stop_source(audio::app::Source::Network);
+        app.players.stop_source(audio::app::Source::Bluetooth);
+        app.players.stop_source(audio::app::Source::Network);
         if let Err(e) = settings.flush() {
             log::warn!("cannot save the settings: {e}");
         }

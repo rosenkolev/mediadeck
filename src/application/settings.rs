@@ -180,8 +180,8 @@ mod tests {
     #[test]
     fn changes_are_checked() {
         let service = SettingsService::open(Box::new(MemoryStore::default()), Overrides::default());
-        service.update(|s| s.audio.volume = 250);
-        assert_eq!(service.get().audio.volume, 100);
+        service.update(|s| s.audio.max_volume = 250);
+        assert_eq!(service.get().audio.max_volume, 100);
     }
 
     #[test]
