@@ -14,20 +14,26 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Playback changes by player: a delayed command fires only if its player's playback did not
-/// change meanwhile.
-static PLAYBACK_CHANGES: std::sync::Mutex<BTreeMap<String, u64>> = std::sync::Mutex::new(BTreeMap::new());
-/// Volume by player before the TV mute key, restored by the next press.
-static VOLUME_BEFORE_MUTE: std::sync::Mutex<BTreeMap<String, u8>> = std::sync::Mutex::new(BTreeMap::new());
+/// What the link remembers between events.
+#[derive(Default)]
+pub struct LinkState {
+    /// Playback changes by player: a delayed command fires only if its player's playback did
+    /// not change meanwhile.
+    playback_changes: Mutex<BTreeMap<String, u64>>,
+    /// Volume by player before the TV mute key, restored by the next press.
+    volume_before_mute: Mutex<BTreeMap<String, u8>>,
+    /// Last failed command by port, for the web page.
+    last_errors: Mutex<BTreeMap<String, String>>,
+}
 /// TV volume keys change the volume by this much.
 const VOLUME_STEP: u8 = 5;
 const MAX_VOLUME: u8 = 100;
 
-fn playback_changes(player: &str) -> u64 {
-    PLAYBACK_CHANGES.lock().unwrap().get(player).copied().unwrap_or_default()
+fn playback_changes(app: &App, player: &str) -> u64 {
+    app.link_state.playback_changes.lock().unwrap().get(player).copied().unwrap_or_default()
 }
 
 /// The player a port belongs to: the one with an output on that HDMI port, else the one phones
@@ -207,13 +213,10 @@ pub trait TvPorts: Send + Sync {
     fn events(&self) -> tokio::sync::mpsc::UnboundedReceiver<(String, Event)>;
 }
 
-/// Last failed command by port, for the web page.
-static LAST_ERRORS: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
-
 /// The ports, with the last error of each.
 pub fn gateways(app: &App) -> Vec<Gateway> {
     let Some(tv) = app.tv.get() else { return Vec::new() };
-    let errors = LAST_ERRORS.lock().unwrap();
+    let errors = app.link_state.last_errors.lock().unwrap();
     tv.ports().into_iter().map(|g| Gateway { last_error: errors.get(&g.info.node).cloned(), ..g }).collect()
 }
 
@@ -297,11 +300,11 @@ fn volume_key(app: &App, player: &str, key: &str) {
         "volume_down" => set(v.saturating_sub(VOLUME_STEP)),
         // Mute toggles: the next press brings the old level back.
         "mute" => {
-            let before = VOLUME_BEFORE_MUTE.lock().unwrap().remove(player);
+            let before = app.link_state.volume_before_mute.lock().unwrap().remove(player);
             match before {
                 Some(before) => set(before),
                 None if v > 0 => {
-                    VOLUME_BEFORE_MUTE.lock().unwrap().insert(player.to_string(), v);
+                    app.link_state.volume_before_mute.lock().unwrap().insert(player.to_string(), v);
                     set(0);
                 }
                 None => {}
@@ -341,7 +344,7 @@ pub async fn run(app: Arc<App>) {
                 last_source = source;
             }
             if now != before {
-                *PLAYBACK_CHANGES.lock().unwrap().entry(id.clone()).or_default() += 1;
+                *app.link_state.playback_changes.lock().unwrap().entry(id.clone()).or_default() += 1;
                 if now == "playing" {
                     fire(&app, &id, "playing", Some(source));
                 } else if before == "playing" {
@@ -434,12 +437,12 @@ fn id() -> String {
 /// not change meanwhile (pause, play, pause again restarts the wait).
 fn send(app: &Arc<App>, gateway: &str, cmd: Command, delay: Option<(u64, &str)>) {
     let Some(tv) = app.tv.get().cloned() else { return };
-    let delay = delay.map(|(secs, player)| (secs, player.to_string(), playback_changes(player)));
+    let delay = delay.map(|(secs, player)| (secs, player.to_string(), playback_changes(app, player)));
     let (gateway, app) = (gateway.to_string(), app.clone());
     tokio::spawn(async move {
         if let Some((secs, player, changes)) = delay {
             tokio::time::sleep(Duration::from_secs(secs)).await;
-            if playback_changes(&player) != changes {
+            if playback_changes(&app, &player) != changes {
                 return;
             }
         }
@@ -448,21 +451,21 @@ fn send(app: &Arc<App>, gateway: &str, cmd: Command, delay: Option<(u64, &str)>)
             return log::debug!("link {gateway}: port not found");
         };
         if wants_reply {
-            record(&gateway, &reply);
+            record(&app, &gateway, &reply);
             app.notify();
         }
     });
 }
 
 /// Keep the failures of a reply for the web page.
-fn record(gateway: &str, reply: &Reply) {
+fn record(app: &App, gateway: &str, reply: &Reply) {
     let failed: Vec<String> = reply
         .results
         .iter()
         .filter(|f| !f.ok)
         .map(|f| format!("{} {}: {}", f.device, f.field, f.message.clone().unwrap_or_default()))
         .collect();
-    let mut errors = LAST_ERRORS.lock().unwrap();
+    let mut errors = app.link_state.last_errors.lock().unwrap();
     if failed.is_empty() {
         errors.remove(gateway);
     } else {

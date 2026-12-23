@@ -70,6 +70,8 @@ pub struct App {
     pub tv: std::sync::OnceLock<Arc<dyn crate::audio::tv_link::TvPorts>>,
     /// Linked HDMI ports and their rules (see `tv_link`).
     pub links: Mutex<Vec<crate::audio::tv_link::Link>>,
+    /// What the TV link remembers between events.
+    pub link_state: crate::audio::tv_link::LinkState,
     /// The broker ("host:port") while connected.
     pub mqtt_broker: Mutex<Option<String>>,
 }
@@ -100,6 +102,7 @@ impl App {
             check_now: tokio::sync::Notify::new(),
             tv: std::sync::OnceLock::new(),
             links,
+            link_state: Default::default(),
             mqtt_broker: Mutex::new(None),
         })
     }

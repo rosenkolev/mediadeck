@@ -1,43 +1,48 @@
-//! MediaDeck as a whole: the real program, used through its web page API, without hardware.
+//! MediaDeck as a whole: the real program, in this process, used through its web page API.
 //! Bluetooth, sound cards and HDMI-CEC are missing here, as on a fresh install without them.
 
+use mediadeck::{Overrides, Privilege, Start};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const NO_CONTENT: u16 = 204;
+/// A user id that is not root.
+const TEST_UID: u32 = 1000;
 
+/// One running MediaDeck, on its own thread and runtime.
 struct Deck {
-    child: Child,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     port: u16,
     data: PathBuf,
 }
 
 impl Deck {
-    fn start(name: &str, env: &[(&str, &str)]) -> Deck {
+    fn start(name: &str, overrides: Overrides) -> Deck {
         let data = std::env::temp_dir().join(format!("mediadeck-it-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        Deck::start_in(data, env)
+        Deck::start_in(data, overrides)
     }
 
-    fn start_in(data: PathBuf, env: &[(&str, &str)]) -> Deck {
+    fn start_in(data: PathBuf, overrides: Overrides) -> Deck {
         let port = free_port();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_mediadeck"));
-        command
-            .env_clear()
-            .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("DATA_DIR", &data)
-            .env("HTTP_PORT", port.to_string())
-            .env("MQTT_ENABLED", "false")
-            .env("RUN_AS_ROOT", "1")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for (k, v) in env {
-            command.env(k, v);
-        }
-        let deck = Deck { child: command.spawn().unwrap(), port, data };
+        let overrides = Overrides { web_port: Some(port), mqtt_enabled: Some(false), ..overrides };
+        let start = Start {
+            data_dir: data.clone(),
+            overrides,
+            privilege: Privilege::Started { uid: TEST_UID },
+            cec_adapters: Vec::new(),
+        };
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(mediadeck::run(start, async {
+                let _ = stopped.await;
+            }));
+        });
+        let deck = Deck { stop: Some(stop), thread: Some(thread), port, data };
         deck.wait_until_up();
         deck
     }
@@ -80,16 +85,23 @@ impl Deck {
 
     /// Stop it the way Docker does, so pending settings are written.
     fn stop(mut self) -> PathBuf {
-        let _ = Command::new("kill").arg("-TERM").arg(self.child.id().to_string()).status();
-        let _ = self.child.wait();
+        self.halt();
         std::mem::take(&mut self.data)
+    }
+
+    fn halt(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
 impl Drop for Deck {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.halt();
         if !self.data.as_os_str().is_empty() {
             let _ = std::fs::remove_dir_all(&self.data);
         }
@@ -114,7 +126,7 @@ fn status(result: Result<ureq::Response, ureq::Error>) -> u16 {
 
 #[test]
 fn one_page_for_sound_and_tv() {
-    let deck = Deck::start("pages", &[]);
+    let deck = Deck::start("pages", Overrides::default());
     for path in ["/", "/tv", "/tv/"] {
         let page = ureq::get(&deck.url(path)).call().unwrap().into_string().unwrap(); // redirected to /
         assert!(page.contains("<title>MediaDeck</title>"), "{path}");
@@ -124,7 +136,7 @@ fn one_page_for_sound_and_tv() {
 
 #[test]
 fn the_api_answers_only_its_own_page() {
-    let deck = Deck::start("access", &[]);
+    let deck = Deck::start("access", Overrides::default());
     assert_eq!(status(ureq::get(&deck.url("/api/state")).call()), 403);
     let state = deck.json("/api/state");
     assert_eq!(state["status"]["bluez_ok"], false);
@@ -134,7 +146,7 @@ fn the_api_answers_only_its_own_page() {
 
 #[test]
 fn a_password_protects_the_api() {
-    let deck = Deck::start("password", &[("WEB_PASSWORD", "open sesame")]);
+    let deck = Deck::start("password", Overrides { web_password: Some("open sesame".into()), ..Default::default() });
     assert_eq!(status(deck.page_call("GET", "/api/state").call()), 401);
     let with_password = deck.page_call("GET", "/api/state").set("Authorization", "Bearer open%20sesame").call();
     assert_eq!(status(with_password), 200);
@@ -142,7 +154,8 @@ fn a_password_protects_the_api() {
 
 #[test]
 fn settings_are_saved_and_survive_a_restart() {
-    let deck = Deck::start("settings", &[("MQTT_PASSWORD", "from-environment")]);
+    let deck =
+        Deck::start("settings", Overrides { mqtt_password: Some("from-environment".into()), ..Default::default() });
     let mut page = deck.json("/api/config");
     page["latency_ms"] = 300.into();
     page["keep_hdmi_on"] = true.into();
@@ -157,14 +170,14 @@ fn settings_are_saved_and_survive_a_restart() {
     assert_eq!(saved["audio"]["latency_ms"], 300);
     assert_eq!(saved["mqtt"]["password"], "", "values from the environment are never saved");
 
-    let again = Deck::start_in(data, &[]);
+    let again = Deck::start_in(data, Overrides::default());
     assert_eq!(again.json("/api/config")["latency_ms"], 300);
     assert_eq!(again.json("/api/config")["keep_hdmi_on"], true);
 }
 
 #[test]
 fn unsafe_sound_devices_are_refused() {
-    let deck = Deck::start("outputs", &[]);
+    let deck = Deck::start("outputs", Overrides::default());
     let mut page = deck.json("/api/config");
     page["outputs"][0]["device"] = "file:'|sh -c id'".into();
     assert_eq!(deck.put_json("/api/config", page).0, 400);
@@ -173,7 +186,7 @@ fn unsafe_sound_devices_are_refused() {
 
 #[test]
 fn pairing_without_bluetooth_does_not_open_a_window() {
-    let deck = Deck::start("pairing", &[]);
+    let deck = Deck::start("pairing", Overrides::default());
     assert_eq!(status(deck.page_call("POST", "/api/pair").call()), 204);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(deck.json("/api/state")["pairing_secs_left"], 0);
@@ -181,7 +194,7 @@ fn pairing_without_bluetooth_does_not_open_a_window() {
 
 #[test]
 fn groups_make_players_of_their_own() {
-    let deck = Deck::start("groups", &[]);
+    let deck = Deck::start("groups", Overrides::default());
     let mut page = deck.json("/api/config");
     let output = |device: &str| serde_json::json!({ "device": device, "name": device, "enabled": true });
     page["outputs"] = serde_json::json!([output("null"), output("hw:CARD=a,DEV=0"), output("hw:CARD=b,DEV=0")]);
@@ -209,7 +222,7 @@ fn groups_make_players_of_their_own() {
 
 #[test]
 fn a_group_needs_two_outputs() {
-    let deck = Deck::start("small-group", &[]);
+    let deck = Deck::start("small-group", Overrides::default());
     let group = serde_json::json!({ "name": "Alone", "default_volume": 40, "outputs": ["default"] });
     assert_eq!(deck.send_json("POST", "/api/groups", group).0, 400);
 }

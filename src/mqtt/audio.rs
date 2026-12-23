@@ -20,13 +20,14 @@ pub async fn run(app: Arc<App>, hub: Hub) {
     let node = crate::audio::tv_link::node(&app);
     let base = base(&app);
     let (link, mut notes) = hub.join();
+    let announced = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     // Publish state on every change (debounced); re-announce entities when outputs change.
     {
         let app = app.clone();
         let link = link.clone();
         let topic = format!("{base}/state");
-        let (prefix, node, base) = (prefix.clone(), node.clone(), base.clone());
+        let (prefix, node, base, announced) = (prefix.clone(), node.clone(), base.clone(), announced.clone());
         tokio::spawn(async move {
             let mut rx = app.changed.subscribe();
             let mut last = String::new();
@@ -39,7 +40,7 @@ pub async fn run(app: Arc<App>, hub: Hub) {
                 let now = discovery_shape(&app);
                 if now != shape {
                     shape = now;
-                    publish_discovery(&app, &link, &prefix, &node, &base).await;
+                    publish_discovery(&app, &link, &prefix, &node, &base, &announced).await;
                 }
                 let payload = state_json(&app);
                 if payload != last {
@@ -56,9 +57,9 @@ pub async fn run(app: Arc<App>, hub: Hub) {
                 app.clear_problem("mqtt");
                 *app.mqtt_broker.lock().unwrap() = Some(broker);
                 let (app, link) = (app.clone(), link.clone());
-                let (prefix, node, base) = (prefix.clone(), node.clone(), base.clone());
+                let (prefix, node, base, announced) = (prefix.clone(), node.clone(), base.clone(), announced.clone());
                 tokio::spawn(async move {
-                    publish_discovery(&app, &link, &prefix, &node, &base).await;
+                    publish_discovery(&app, &link, &prefix, &node, &base, &announced).await;
                     link.subscribe(format!("{base}/cmd/#"), QoS::AtLeastOnce).await;
                     link.publish(format!("{base}/state"), QoS::AtMostOnce, true, state_json(&app)).await;
                 });
@@ -212,7 +213,15 @@ const REMOVED: [(&str, &str); 19] = [
     ("number", "setting_latency_ms"),
 ];
 
-async fn publish_discovery(app: &App, client: &Link, prefix: &str, node: &str, base: &str) {
+/// `announced`: the groups announced last time, so the entities of removed ones are removed.
+async fn publish_discovery(
+    app: &App,
+    client: &Link,
+    prefix: &str,
+    node: &str,
+    base: &str,
+    announced: &std::sync::Mutex<Vec<String>>,
+) {
     let name = app.cfg().name.clone();
     let device = json!({
         "identifiers": [node],
@@ -329,7 +338,7 @@ async fn publish_discovery(app: &App, client: &Link, prefix: &str, node: &str, b
         numbers.push((format!("output_volume_{id}"), e));
     }
     numbers.extend(group_volume_entities(app, &common, base, &state));
-    for id in gone_groups(app) {
+    for id in gone_groups(app, announced) {
         let topic = format!("{prefix}/number/{node}/group_volume_{id}/config");
         client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
@@ -349,12 +358,10 @@ async fn publish_discovery(app: &App, client: &Link, prefix: &str, node: &str, b
 }
 
 /// Groups announced to Home Assistant, to remove the entities of a removed group.
-static ANNOUNCED_GROUPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
 /// Groups announced before that are gone now; remembers the groups there are now.
-fn gone_groups(app: &App) -> Vec<String> {
+fn gone_groups(app: &App, announced: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
     let now: Vec<String> = app.cfg().audio.groups.iter().map(|g| g.id.clone()).collect();
-    let before = std::mem::replace(&mut *ANNOUNCED_GROUPS.lock().unwrap(), now.clone());
+    let before = std::mem::replace(&mut *announced.lock().unwrap(), now.clone());
     before.into_iter().filter(|id| !now.contains(id)).collect()
 }
 

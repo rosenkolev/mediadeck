@@ -31,7 +31,8 @@ outer ones, and `tests/architecture.rs` checks that.
 | `src/web`, `src/mqtt`, `src/dlna` | Adapters: the web page and its API, Home Assistant over MQTT, the DLNA player |
 | `src/audio`, `src/cec`, `src/bluetooth` | Sound cards and streams, HDMI-CEC per HDMI port, SBC and phone keys: not split into the layers yet |
 
-`tests/app.rs` runs the whole program without hardware and uses it through the web API.
+`tests/app.rs` runs the whole program in the test process, without hardware, and uses it through
+the web API.
 
 ```sh
 sudo apt-get install libasound2-dev libsbc-dev   # Debian, Ubuntu

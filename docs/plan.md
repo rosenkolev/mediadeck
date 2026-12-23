@@ -164,7 +164,9 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 - The sound handover rules (`domain/playback.rs`) as plain code with tests.
 - The link between the sound and the TV is direct calls through `TvPorts`, not MQTT
   ([ADR 0002](adr/0002-tv-control-on-this-board-only.md)).
-- `tests/app.rs` runs the whole program without hardware and uses it through the web API.
+- `tests/app.rs` runs the whole program in the test process, without hardware, and uses it through
+  the web API. `lib.rs` builds the parts and connects them; `main.rs` only reads the board
+  (`board`) and waits for the stop signal.
 - **Audio groups, without the page yet.** The rules are in `domain/players.rs`. Each player has its own
   sound owner, status and open outputs (`audio/players.rs`), and its own DLNA renderer. The main volume
   of older settings files becomes a group of the outputs that were on. Phones, the TV link and the old
