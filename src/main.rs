@@ -137,6 +137,9 @@ fn main() {
             _ = term.recv() => {}
         }
         log::info!("stopping");
+        if settings.get().dlna.enabled {
+            dlna::ssdp::goodbye(&app).await;
+        }
         app.players.stop_source(audio::app::Source::Bluetooth);
         app.players.stop_source(audio::app::Source::Network);
         if let Err(e) = settings.flush() {

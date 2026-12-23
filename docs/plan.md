@@ -179,6 +179,8 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   else to the player that phones play on (see the [glossary](../GLOSSARY.md)). The port's TV volume
   keys and the volume the TV shows are that player's, and its rules ("turn the receiver on when
   playback starts") follow that player's playback. TV remote keys still reach only a phone.
+- **SSDP goodbye.** A renderer whose player is removed, or whose id changes, sends `ssdp:byebye`
+  at once, and a new one `ssdp:alive`. All renderers say goodbye when MediaDeck stops.
 
 Still open:
 
@@ -190,8 +192,6 @@ Still open:
   groups (phase 1), when the sound part gets its new shape anyway.
 - **Fake BlueZ, ALSA and CEC adapters** for whole-app tests with phones and a TV.
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
-- **A removed player's renderer** is not announced as gone over SSDP; controllers forget it
-  after 30 minutes.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with
 one handle and black-box tests, and hardware behind real and fake adapters.
