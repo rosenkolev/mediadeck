@@ -16,14 +16,14 @@ const RETAINED_WINDOW: Duration = Duration::from_secs(3);
 
 /// `<prefix>/<component>/<node>/<object>/config`: every discovery config of this node.
 fn own_discovery(app: &App, prefix: &str) -> String {
-    format!("{prefix}/+/{}/+/config", app.node)
+    format!("{prefix}/+/{}/+/config", app.node())
 }
 
 pub async fn run(app: Arc<App>) {
-    let Some(hub) = app.hub.get().cloned() else { return };
+    let Some(hub) = app.mqtt().hub.get().cloned() else { return };
     let prefix = app.cfg().mqtt.discovery_prefix.clone();
     let (link, mut notes) = hub.join();
-    *app.mqtt.lock().unwrap() = Some(link.clone());
+    *app.mqtt().link.lock().unwrap() = Some(link.clone());
     app.spawn(publisher(app.clone(), link.clone()));
     app.spawn(event_publisher(app.clone(), link.clone()));
 
@@ -32,14 +32,14 @@ pub async fn run(app: Arc<App>) {
         match note {
             Note::Connected(broker) => {
                 app.clear_problem("mqtt");
-                *app.mqtt_broker.lock().unwrap() = Some(broker);
+                *app.mqtt().broker.lock().unwrap() = Some(broker);
                 // Own task: publishing waits for room in the queue that only the hub empties.
                 let (app, link, prefix) = (app.clone(), link.clone(), prefix.clone());
                 let task = app.clone();
                 task.spawn(async move { announce(&app, &link, &prefix).await });
             }
             Note::Lost(problem) => {
-                *app.mqtt_broker.lock().unwrap() = None;
+                *app.mqtt().broker.lock().unwrap() = None;
                 app.set_problem(problem);
             }
             Note::Message { topic, payload, retain } => on_publish(&app, &link, &mut repeats, &topic, &payload, retain),
@@ -49,8 +49,9 @@ pub async fn run(app: Arc<App>) {
 
 /// The port stops: peers see it offline, and its subscriptions end.
 pub fn leave(app: &App) {
-    let Some(link) = app.mqtt.lock().unwrap().take() else { return };
-    let topic = format!("{}/availability", app.base);
+    *app.mqtt().broker.lock().unwrap() = None;
+    let Some(link) = app.mqtt().link.lock().unwrap().take() else { return };
+    let topic = format!("{}/availability", app.base());
     tokio::spawn(async move {
         link.publish(topic, QoS::AtLeastOnce, true, "offline").await;
         link.leave();
@@ -60,7 +61,7 @@ pub fn leave(app: &App) {
 /// A port that is turned off: remove what an earlier run left on the broker (its peer
 /// announcement, state and Home Assistant entities).
 pub async fn retire(app: Arc<App>) {
-    let Some(hub) = app.hub.get().cloned() else { return };
+    let Some(hub) = app.mqtt().hub.get().cloned() else { return };
     let (link, mut notes) = hub.join();
     let filter = own_discovery(&app, &app.cfg().mqtt.discovery_prefix);
     let mut found: HashSet<String> = HashSet::new();
@@ -84,32 +85,35 @@ pub async fn retire(app: Arc<App>) {
         }
     }
     if connected {
-        let base = app.base.clone();
-        let topics = [crate::mqtt::peerlink::discovery_topic(&app.node)]
+        let base = app.base().to_string();
+        let topics = [crate::mqtt::peerlink::discovery_topic(app.node())]
             .into_iter()
             .chain(["availability", "state", "devices", "problems"].map(|t| format!("{base}/{t}")))
             .chain(found);
         for topic in topics {
             link.publish(topic, QoS::AtLeastOnce, true, "").await;
         }
-        log::info!("HDMI {}: turned off; its Home Assistant entities and peer announcement are removed", app.hdmi + 1);
+        log::info!(
+            "HDMI {}: turned off; its Home Assistant entities and peer announcement are removed",
+            app.hdmi() + 1
+        );
     }
     // No broker: nothing to clean now.
     link.leave();
 }
 
 async fn announce(app: &App, client: &Link, prefix: &str) {
-    let base = &app.base;
-    app.published.lock().unwrap().retained.clear();
+    let base = &app.base();
+    app.mqtt().published.lock().unwrap().retained.clear();
     client.subscribe(format!("{base}/cmd"), QoS::AtLeastOnce).await;
     client.subscribe(format!("{base}/ha/#"), QoS::AtMostOnce).await;
     client.subscribe(format!("{}/+", crate::mqtt::peerlink::DISCOVERY_ROOT), QoS::AtLeastOnce).await;
     client.subscribe(own_discovery(app, prefix), QoS::AtMostOnce).await;
     let info = serde_json::to_string(&app.info()).unwrap_or_default();
-    client.publish(crate::mqtt::peerlink::discovery_topic(&app.node), QoS::AtLeastOnce, true, info).await;
+    client.publish(crate::mqtt::peerlink::discovery_topic(app.node()), QoS::AtLeastOnce, true, info).await;
     client.publish(format!("{base}/availability"), QoS::AtLeastOnce, true, "online").await;
     // A restarted broker may have lost the retained topics.
-    let state = serde_json::to_string(&app.model.lock().unwrap().state(app.bus.is_up())).unwrap_or_default();
+    let state = serde_json::to_string(&app.state()).unwrap_or_default();
     client.publish(format!("{base}/state"), QoS::AtLeastOnce, true, state).await;
     let problems: Vec<String> =
         app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
@@ -126,7 +130,7 @@ async fn announce(app: &App, client: &Link, prefix: &str) {
     tokio::time::sleep(RETAINED_WINDOW).await;
     client.unsubscribe(own_discovery(app, prefix)).await;
     let stale: Vec<String> = {
-        let mut p = app.published.lock().unwrap();
+        let mut p = app.mqtt().published.lock().unwrap();
         let retained = std::mem::take(&mut p.retained);
         retained.difference(&p.topics).cloned().collect()
     };
@@ -136,7 +140,7 @@ async fn announce(app: &App, client: &Link, prefix: &str) {
 }
 
 fn on_publish(app: &Arc<App>, client: &Link, repeats: &mut RepeatFilter, topic: &str, payload: &[u8], retain: bool) {
-    let base = &app.base;
+    let base = &app.base();
     if topic == format!("{base}/cmd") {
         if retain {
             log::warn!("ignored a retained command (it would run again on every restart)");
@@ -157,7 +161,7 @@ fn on_publish(app: &Arc<App>, client: &Link, repeats: &mut RepeatFilter, topic: 
             let (from, wants_reply) = (cmd.from.clone(), cmd.reply);
             let reply = crate::cec::command::execute(&app, cmd).await;
             if wants_reply {
-                let topic = crate::mqtt::peerlink::reply_topic(&app.base, &from);
+                let topic = crate::mqtt::peerlink::reply_topic(app.base(), &from);
                 let _ = client
                     .publish(topic, QoS::AtLeastOnce, false, serde_json::to_string(&reply).unwrap_or_default())
                     .await;
@@ -169,22 +173,19 @@ fn on_publish(app: &Arc<App>, client: &Link, repeats: &mut RepeatFilter, topic: 
         }
     } else if let Some(node) = topic.strip_prefix(&format!("{}/", crate::mqtt::peerlink::DISCOVERY_ROOT)) {
         on_peer_info(app, client, node, payload);
-    } else if let Some(node) = peer_by_availability(app, topic) {
-        let online = payload == b"online";
-        if let Some(p) = app.peers.lock().unwrap().get_mut(&node) {
-            p.online = online;
-        }
-        app.notify();
+    } else if let Some(node) = topic.strip_suffix("/availability").and_then(|base| app.peer_at(base)) {
+        app.set_peer_online(&node, payload == b"online");
     } else if retain && !payload.is_empty() && topic.ends_with("/config") {
-        app.published.lock().unwrap().retained.insert(topic.to_string());
+        app.mqtt().published.lock().unwrap().retained.insert(topic.to_string());
     }
 }
 
 fn on_peer_info(app: &App, client: &Link, node: &str, payload: &[u8]) {
-    if node == app.node || !crate::mqtt::peerlink::valid_node(node) {
+    if node == app.node() || !crate::mqtt::peerlink::valid_node(node) {
         return;
     }
-    let old_base = app.peers.lock().unwrap().get(node).map(|p| p.info.base.clone());
+    let old = app.peer(node);
+    let old_base = old.as_ref().map(|p| p.info.base.clone());
     let unsubscribe = |base: Option<String>| {
         let Some(base) = base else { return };
         let client = client.clone();
@@ -193,25 +194,21 @@ fn on_peer_info(app: &App, client: &Link, node: &str, payload: &[u8]) {
         });
     };
     if payload.is_empty() {
-        app.peers.lock().unwrap().remove(node);
-        unsubscribe(old_base);
-        return app.notify();
+        app.forget_peer(node);
+        return unsubscribe(old_base);
     }
     let Ok(info) = serde_json::from_slice::<Info>(payload) else { return };
     if info.peer_api != crate::mqtt::peerlink::PEER_API || info.node != node {
         return log::info!("peer {node}: protocol {} not supported", info.peer_api);
     }
     // A wildcard or a base overlapping ours would break the subscription or steal our topics.
-    if !crate::mqtt::peerlink::safe_base(&info.base, &app.base) {
+    if !crate::mqtt::peerlink::safe_base(&info.base, app.base()) {
         return log::warn!("peer {node}: ignored, its base {:?} is not a plain topic", info.base);
     }
     let same_base = old_base.as_deref() == Some(info.base.as_str());
-    {
-        let mut peers = app.peers.lock().unwrap();
-        // A re-announcement keeps the known online state; the retained availability follows.
-        let online = same_base && peers.get(node).is_some_and(|p| p.online);
-        peers.insert(node.into(), Peer { info: info.clone(), online });
-    }
+    // A re-announcement keeps the known online state; the retained availability follows.
+    let online = same_base && old.is_some_and(|p| p.online);
+    app.set_peer(Peer { info: info.clone(), online });
     if !same_base {
         unsubscribe(old_base);
         let (client, base) = (client.clone(), info.base.clone());
@@ -219,15 +216,6 @@ fn on_peer_info(app: &App, client: &Link, node: &str, payload: &[u8]) {
             client.subscribe(format!("{base}/availability"), QoS::AtLeastOnce).await;
         });
     }
-    app.notify();
-}
-
-fn peer_by_availability(app: &App, topic: &str) -> Option<String> {
-    peer_by_base(app, topic.strip_suffix("/availability")?)
-}
-
-fn peer_by_base(app: &App, base: &str) -> Option<String> {
-    app.peers.lock().unwrap().values().find(|p| p.info.base == base).map(|p| p.info.node.clone())
 }
 
 /// Home Assistant entities publish plain values to `<base>/ha/<device>/<field>`.
@@ -268,7 +256,7 @@ fn ha_command(app: &Arc<App>, path: &str, payload: &str) {
 
 /// State on every change (debounced); the catalog and HA discovery when they change.
 async fn publisher(app: Arc<App>, client: Link) {
-    let mut rx = app.changed.subscribe();
+    let mut rx = app.watch();
     let (mut last_state, mut last_info, mut last_problems) = (String::new(), String::new(), String::new());
     loop {
         if rx.changed().await.is_err() {
@@ -276,16 +264,16 @@ async fn publisher(app: Arc<App>, client: Link) {
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         publish_catalog(&app, &client, false).await;
-        let state = serde_json::to_string(&app.model.lock().unwrap().state(app.bus.is_up())).unwrap_or_default();
+        let state = serde_json::to_string(&app.state()).unwrap_or_default();
         if state != last_state {
-            client.publish(format!("{}/state", app.base), QoS::AtLeastOnce, true, state.clone()).await;
+            client.publish(format!("{}/state", app.base()), QoS::AtLeastOnce, true, state.clone()).await;
             last_state = state;
         }
         // A rename changes the announcement; problems feed the HA problem sensor.
         let info = serde_json::to_string(&app.info()).unwrap_or_default();
         if info != last_info {
             let _ = client
-                .publish(crate::mqtt::peerlink::discovery_topic(&app.node), QoS::AtLeastOnce, true, info.clone())
+                .publish(crate::mqtt::peerlink::discovery_topic(app.node()), QoS::AtLeastOnce, true, info.clone())
                 .await;
             last_info = info;
         }
@@ -293,14 +281,14 @@ async fn publisher(app: Arc<App>, client: Link) {
             app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
         let problems = serde_json::to_string(&problems).unwrap_or_default();
         if problems != last_problems {
-            client.publish(format!("{}/problems", app.base), QoS::AtLeastOnce, true, problems.clone()).await;
+            client.publish(format!("{}/problems", app.base()), QoS::AtLeastOnce, true, problems.clone()).await;
             last_problems = problems;
         }
     }
 }
 
 async fn event_publisher(app: Arc<App>, client: Link) {
-    let mut events = app.events.subscribe();
+    let mut events = app.subscribe_events();
     loop {
         let e = match events.recv().await {
             Ok(e) => e,
@@ -314,11 +302,33 @@ async fn event_publisher(app: Arc<App>, client: Link) {
             continue;
         }
         let text = serde_json::to_string(&e).unwrap_or_default();
-        client.publish(format!("{}/event", app.base), QoS::AtLeastOnce, false, text).await;
+        client.publish(format!("{}/event", app.base()), QoS::AtLeastOnce, false, text).await;
         if let (Some(device), Some(key)) = (&e.device, &e.key) {
             let payload = json!({ "event_type": key }).to_string();
-            client.publish(format!("{}/key/{device}", app.base), QoS::AtMostOnce, false, payload).await;
+            client.publish(format!("{}/key/{device}", app.base()), QoS::AtMostOnce, false, payload).await;
         }
+    }
+}
+
+/// What the MQTT side keeps for one port: the board's connection, the port's link while it
+/// runs, the broker while connected, and what was published.
+#[derive(Default)]
+pub struct PortMqtt {
+    pub(in crate::mqtt) hub: std::sync::OnceLock<crate::mqtt::hub::Hub>,
+    pub(in crate::mqtt) link: std::sync::Mutex<Option<Link>>,
+    pub(in crate::mqtt) broker: std::sync::Mutex<Option<String>>,
+    pub(in crate::mqtt) published: std::sync::Mutex<Published>,
+}
+
+impl PortMqtt {
+    /// The board's one MQTT connection, set once at start.
+    pub fn connect(&self, hub: crate::mqtt::hub::Hub) {
+        let _ = self.hub.set(hub);
+    }
+
+    /// The broker ("host:port") while connected.
+    pub fn broker(&self) -> Option<String> {
+        self.broker.lock().unwrap().clone()
     }
 }
 
@@ -335,7 +345,7 @@ pub struct Published {
 /// `devices` topic and HA discovery, when the catalog, the name, the address, the key buttons
 /// or the prefix changed (or `force`). Entities no longer offered get an empty config (removed).
 async fn publish_catalog(app: &App, client: &Link, force: bool) {
-    let catalog = app.model.lock().unwrap().catalog();
+    let catalog = app.catalog();
     let text = serde_json::to_string(&catalog).unwrap_or_default();
     let cfg = app.cfg();
     let port = app.port();
@@ -347,19 +357,19 @@ async fn publish_catalog(app: &App, client: &Link, force: bool) {
         cfg.mqtt.discovery_prefix,
         port.mqtt_controls
     );
-    if !force && app.published.lock().unwrap().key == key {
+    if !force && app.mqtt().published.lock().unwrap().key == key {
         return;
     }
     let entities = discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &port.key_buttons);
     let gone: Vec<String> = {
-        let mut last = app.published.lock().unwrap();
+        let mut last = app.mqtt().published.lock().unwrap();
         last.key = key;
         let now: HashSet<String> = entities.iter().map(|(t, _)| t.clone()).collect();
         let gone = last.topics.difference(&now).cloned().collect();
         last.topics = now;
         gone
     };
-    client.publish(format!("{}/devices", app.base), QoS::AtLeastOnce, true, text).await;
+    client.publish(format!("{}/devices", app.base()), QoS::AtLeastOnce, true, text).await;
     for (topic, payload) in entities {
         client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
     }
@@ -370,7 +380,7 @@ async fn publish_catalog(app: &App, client: &Link, force: bool) {
 
 /// Remove a forgotten device's entities from Home Assistant.
 pub async fn forget(app: &App, device: &crate::mqtt::peerlink::Device) {
-    let Some(client) = app.mqtt.lock().unwrap().clone() else { return };
+    let Some(client) = app.mqtt().link.lock().unwrap().clone() else { return };
     let cfg = app.cfg();
     let port = app.port();
     let catalog = crate::mqtt::peerlink::Devices { devices: vec![device.clone()] };
@@ -388,10 +398,10 @@ fn discovery(
     prefix: &str,
     key_buttons: &[String],
 ) -> Vec<(String, Value)> {
-    let (node, base) = (&app.node, &app.base);
+    let (node, base) = (&app.node(), &app.base());
     let controls = app.port().mqtt_controls;
     let state = format!("{base}/state");
-    let board = app.hub.get().map(|h| h.availability().to_string()).unwrap_or_default();
+    let board = app.mqtt().hub.get().map(|h| h.availability().to_string()).unwrap_or_default();
     let gateway_name = app.name();
     let gateway = json!({
         "identifiers": [node],
@@ -430,7 +440,7 @@ fn discovery(
         // up get the port, so two ports that see the same TV never ask for the same id.
         let label = if d.id == BUS { gateway_name.as_str() } else { d.name.as_str() };
         let label = if slug(label).is_empty() { d.id.as_str() } else { label };
-        let port = if app.hdmi > 0 && d.id != BUS { format!("hdmi{}_", app.hdmi + 1) } else { String::new() };
+        let port = if app.hdmi() > 0 && d.id != BUS { format!("hdmi{}_", app.hdmi() + 1) } else { String::new() };
         let mut entity = |component: &str, cap: &str, name: &str, extra: Value| {
             let id = format!("{node}_{}_{cap}", d.id);
             let mut e = json!({
@@ -613,8 +623,9 @@ mod tests {
             settings,
             Arc::new(crate::cec::fake_tv::FakeTvs(Vec::new())),
         );
+        // The devices the port would have found.
         let catalog = {
-            let mut m = app.model.lock().unwrap();
+            let mut m = crate::cec::catalog::Model::default();
             m.bind(Found { la: 0, phys: Some(0), osd_name: Some("TV".into()), vendor: None });
             m.bind(Found { la: 5, phys: Some(0x1000), osd_name: Some("AVR".into()), vendor: None });
             m.catalog()
@@ -622,7 +633,7 @@ mod tests {
         let entities = discovery(&app, &catalog, "homeassistant", &["ok".into()]);
         let _ = std::fs::remove_dir_all(dir);
         let commands = entities.iter().any(|(_, e)| e.get("command_topic").is_some());
-        let topic = |t: &str| t.replace(&format!("/{}/", app.node), "/").replace("homeassistant/", "");
+        let topic = |t: &str| t.replace(&format!("/{}/", app.node()), "/").replace("homeassistant/", "");
         (entities.iter().map(|(t, _)| topic(t).replace("/config", "")).collect(), commands)
     }
 

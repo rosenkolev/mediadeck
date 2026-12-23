@@ -189,6 +189,11 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   web, MQTT, DLNA, checks and start-up code use its methods (`watch`, `request_checks`,
   `player`, `stop_all`, `preempt_phone`, ...). They get the `Bluetooth` handle themselves instead
   of through the sound.
+- **The HDMI ports behind their handle.** The fields of the gateway's `App` are private to `cec`.
+  The web, MQTT, phone keys and start-up code use its methods (`state`, `catalog`,
+  `rename_device`, `forget_device`, `key_targets`, `peers`, ...). What only the MQTT side
+  needs (the port's link, the broker, what was published) is `mqtt::cec::PortMqtt`, private to
+  `mqtt`.
 - **A test MQTT broker** (`tests/support/broker.rs`): MQTT 3.1.1 over TCP, with last wills and
   retained messages, so the real MQTT code runs in the tests unchanged. The tests check one
   connection for the board, that TV entities go offline with the board's last will, and a volume
@@ -218,9 +223,8 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 
 Still open:
 
-- **`cec` still shares a large state struct** with the MQTT and web adapters, the TV link and
-  phone keys. Next: its fields become private to `cec` as the sound's did, then the deeper splits
-  (players and outputs, the CEC model behind its handle).
+- **The deeper splits:** players and outputs out of the sound's `App`, and the CEC model behind
+  a handle of its own inside `cec`.
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with

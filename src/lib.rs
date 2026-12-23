@@ -163,7 +163,6 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
         .map(|(a, dir)| cec::gateway::App::new(a.number, a.path, a.key, dir, settings.clone(), cec_devices.clone()))
         .collect();
     for gw in &gateways {
-        let _ = gw.hub.set(hub.clone());
         if let privilege::Privilege::Root { reason } = &privilege {
             gw.set_problem(cec::gateway::Problem::new(
                 "root",
@@ -172,7 +171,7 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
                 reason.text(),
             ));
         }
-        let _ = gw.board.set(gateways.clone());
+        gw.connect(hub.clone(), gateways.clone());
         tokio::spawn(gw.clone().run_saver());
         if gw.port().enabled {
             gw.start();

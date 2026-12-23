@@ -16,6 +16,8 @@ use tokio::sync::{broadcast, watch, Notify};
 pub use crate::domain::problems::{Level, Problem};
 
 /// Problems of the whole board: they stay when a port stops.
+/// Longest name a user gives a device.
+const DEVICE_NAME_CHARS: usize = 40;
 const BOARD_PROBLEMS: [&str; 3] = ["root", "bluetooth", "hid"];
 
 /// Another service on the peer channel.
@@ -28,44 +30,39 @@ pub struct Peer {
 /// One gateway per HDMI port: its own CEC adapter, catalog, sessions, MQTT entities and data folder.
 pub struct App {
     /// The port: `/dev/cec{hdmi}` is HDMI `hdmi + 1`.
-    pub hdmi: u32,
+    pub(in crate::cec) hdmi: u32,
     /// The CEC adapter, e.g. /dev/cec0.
-    pub device: String,
+    pub(in crate::cec) device: String,
     /// Opens the adapter: the kernel's, or a fake in tests.
-    pub devices: Arc<dyn crate::cec::device::CecDevices>,
-    pub data_dir: PathBuf,
-    pub node: String,
-    pub base: String,
+    pub(in crate::cec) devices: Arc<dyn crate::cec::device::CecDevices>,
+    pub(in crate::cec) data_dir: PathBuf,
+    pub(in crate::cec) node: String,
+    pub(in crate::cec) base: String,
     settings: Arc<SettingsService>,
     /// This port in the settings.
-    pub key: String,
-    pub model: Mutex<Model>,
-    pub bus: crate::cec::bus::Bus,
-    pub sessions: Mutex<crate::cec::session::Sessions>,
-    pub peers: Mutex<BTreeMap<String, Peer>>,
+    pub(in crate::cec) key: String,
+    pub(in crate::cec) model: Mutex<Model>,
+    pub(in crate::cec) bus: crate::cec::bus::Bus,
+    pub(in crate::cec) sessions: Mutex<crate::cec::session::Sessions>,
+    pub(in crate::cec) peers: Mutex<BTreeMap<String, Peer>>,
     problems: Problems,
     /// Bus events, to MQTT, sessions, the web UI and consumers inside the gateway.
-    pub events: broadcast::Sender<Event>,
+    pub(in crate::cec) events: broadcast::Sender<Event>,
     /// State changed: MQTT and the web UI publish again.
-    pub changed: watch::Sender<u64>,
+    pub(in crate::cec) changed: watch::Sender<u64>,
     /// Commands for one device run one at a time.
     device_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     save_requested: Notify,
     /// One writer of the data files at a time (the saver task and the stop).
     flushing: Mutex<()>,
-    /// Publishes to MQTT from outside the MQTT task, while the port runs.
-    pub mqtt: Mutex<Option<crate::mqtt::hub::Link>>,
-    /// The board's one MQTT connection, set once at start.
-    pub hub: std::sync::OnceLock<crate::mqtt::hub::Hub>,
-    /// The broker ("host:port") while connected.
-    pub mqtt_broker: Mutex<Option<String>>,
+    /// What the MQTT side keeps for this port.
+    mqtt: crate::mqtt::cec::PortMqtt,
     /// The port's tasks (CEC, sessions, MQTT and theirs): stopped when it is disabled.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Set by start(), cleared by stop().
     started: std::sync::atomic::AtomicBool,
     /// Every port's gateway, set once the web server starts.
-    pub board: std::sync::OnceLock<Vec<Arc<App>>>,
-    pub published: Mutex<crate::mqtt::cec::Published>,
+    pub(in crate::cec) board: std::sync::OnceLock<Vec<Arc<App>>>,
 }
 
 impl App {
@@ -105,13 +102,10 @@ impl App {
             device_locks: Mutex::new(HashMap::new()),
             save_requested: Notify::new(),
             flushing: Mutex::new(()),
-            mqtt: Mutex::new(None),
-            hub: std::sync::OnceLock::new(),
-            mqtt_broker: Mutex::new(None),
+            mqtt: Default::default(),
             tasks: Mutex::new(Vec::new()),
             started: std::sync::atomic::AtomicBool::new(false),
             board: std::sync::OnceLock::new(),
-            published: Mutex::default(),
             hdmi,
             device,
             devices,
@@ -171,7 +165,6 @@ impl App {
         self.sessions.lock().unwrap().clear_restoring();
         crate::cec::bus::close(self);
         crate::mqtt::cec::leave(self);
-        *self.mqtt_broker.lock().unwrap() = None;
         self.problems.retain(|p| BOARD_PROBLEMS.contains(&p.id.as_str()));
         log::info!("HDMI {}: stopped", self.hdmi + 1);
         if retire {
@@ -186,6 +179,147 @@ impl App {
             self.stop(false);
             self.start();
         }
+    }
+
+    // ---------------------------------------------------------------- the handle
+    // What the other modules (web, MQTT, phone keys, start-up) use; the fields stay inside cec.
+
+    /// The board's MQTT connection and every port's gateway, once at start.
+    pub fn connect(&self, hub: crate::mqtt::hub::Hub, board: Vec<Arc<App>>) {
+        self.mqtt.connect(hub);
+        let _ = self.board.set(board);
+    }
+
+    /// The port: `/dev/cec{hdmi}` is HDMI `hdmi + 1`.
+    pub fn hdmi(&self) -> u32 {
+        self.hdmi
+    }
+
+    /// The adapter, such as /dev/cec0.
+    pub fn device(&self) -> &str {
+        &self.device
+    }
+
+    /// This port in the settings.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// The port's id on the peer channel and in Home Assistant.
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// The root of the port's MQTT topics.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn mqtt(&self) -> &crate::mqtt::cec::PortMqtt {
+        &self.mqtt
+    }
+
+    /// Ticks on every change of what the port shows.
+    pub fn watch(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+
+    /// The adapter is open and the TV connected.
+    pub fn bus_up(&self) -> bool {
+        self.bus.is_up()
+    }
+
+    /// The devices and their state, as the peer channel and the web page show them.
+    pub fn state(&self) -> crate::mqtt::peerlink::State {
+        self.model.lock().unwrap().state(self.bus.is_up())
+    }
+
+    pub fn catalog(&self) -> crate::mqtt::peerlink::Devices {
+        self.model.lock().unwrap().catalog()
+    }
+
+    /// The name of the port's TV, else of another device on it.
+    pub fn tv_name(&self) -> Option<String> {
+        let model = self.model.lock().unwrap();
+        let other = model.devices.values().find(|d| d.id != crate::cec::catalog::BOARD_AUDIO);
+        model.devices.get("tv").or(other).map(|d| d.name().to_string())
+    }
+
+    /// Names, key buttons or settings changed: publish the catalog and save it.
+    pub fn catalog_changed(&self) {
+        self.model.lock().unwrap().catalog_dirty = true;
+        self.emit(Vec::new());
+    }
+
+    /// Give a device a name of the user's; false when there is no such device.
+    pub fn rename_device(&self, id: &str, name: &str) -> bool {
+        {
+            let mut model = self.model.lock().unwrap();
+            let Some(dev) = model.devices.get_mut(id) else { return false };
+            dev.user_name = name.trim().chars().take(DEVICE_NAME_CHARS).collect();
+            model.catalog_dirty = true;
+        }
+        self.emit(Vec::new());
+        true
+    }
+
+    /// Forget a device until it is seen again; what it was, if there was one.
+    pub fn forget_device(&self, id: &str) -> Option<crate::mqtt::peerlink::Device> {
+        let mut model = self.model.lock().unwrap();
+        let catalog = model.catalog();
+        model.devices.remove(id).and_then(|_| catalog.devices.into_iter().find(|d| d.id == id))
+    }
+
+    /// Where phone keys go: volume keys to the receiver (or the TV), the others to `target`
+    /// ("source": the device that is the active source, else the TV).
+    pub fn key_targets(&self, target: &str) -> (&'static str, String) {
+        let model = self.model.lock().unwrap();
+        let volume = if model.devices.contains_key("audio") { "audio" } else { "tv" };
+        let other = match target {
+            "source" => model
+                .source
+                .and_then(|p| model.devices.values().find(|d| d.phys == Some(p) && d.live.la.is_some()))
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| "tv".into()),
+            other => other.to_string(),
+        };
+        (volume, other)
+    }
+
+    /// Other services on the peer channel.
+    pub fn peers(&self) -> Vec<Peer> {
+        self.peers.lock().unwrap().values().cloned().collect()
+    }
+
+    pub fn peer(&self, node: &str) -> Option<Peer> {
+        self.peers.lock().unwrap().get(node).cloned()
+    }
+
+    /// A peer announced itself (again).
+    pub fn set_peer(&self, peer: Peer) {
+        self.peers.lock().unwrap().insert(peer.info.node.clone(), peer);
+        self.notify();
+    }
+
+    pub fn forget_peer(&self, node: &str) {
+        self.peers.lock().unwrap().remove(node);
+        self.notify();
+    }
+
+    /// The peer whose topics are under `base`.
+    pub fn peer_at(&self, base: &str) -> Option<String> {
+        self.peers.lock().unwrap().values().find(|p| p.info.base == base).map(|p| p.info.node.clone())
+    }
+
+    pub fn set_peer_online(&self, node: &str, online: bool) {
+        if let Some(p) = self.peers.lock().unwrap().get_mut(node) {
+            p.online = online;
+        }
+        self.notify();
     }
 
     /// Every port's gateway.

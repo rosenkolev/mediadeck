@@ -33,7 +33,7 @@ impl Board {
     }
 
     fn port_keys(&self) -> Vec<String> {
-        self.gateways.iter().map(|g| g.key.clone()).collect()
+        self.gateways.iter().map(|g| g.key().to_string()).collect()
     }
 }
 
@@ -53,7 +53,7 @@ pub fn router(gateways: Vec<Arc<App>>, main: Arc<App>, bluetooth: Arc<Bluetooth>
         .route("/api/bluetooth-name", post(bluetooth_name))
         .with_state(board.clone());
     for app in gateways {
-        router = router.nest(&format!("/cec{}", app.hdmi), gateway_routes(app));
+        router = router.nest(&format!("/cec{}", app.hdmi()), gateway_routes(app));
     }
     router
 }
@@ -61,10 +61,7 @@ pub fn router(gateways: Vec<Arc<App>>, main: Arc<App>, bluetooth: Arc<Bluetooth>
 fn gateway_routes(app: Arc<App>) -> Router {
     Router::new()
         .route("/api/info", get(|State(app): State<Arc<App>>| async move { Json(app.info()) }))
-        .route(
-            "/api/devices",
-            get(|State(app): State<Arc<App>>| async move { Json(app.model.lock().unwrap().catalog()) }),
-        )
+        .route("/api/devices", get(|State(app): State<Arc<App>>| async move { Json(app.catalog()) }))
         .route("/api/state", get(|State(app): State<Arc<App>>| async move { Json(app.snapshot()) }))
         .route("/api/events", get(events))
         .route("/api/cmd", post(command))
@@ -81,20 +78,15 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         .iter()
         .map(|app| {
             // The tab names the port after its TV, else after another device on it.
-            let tv = {
-                let model = app.model.lock().unwrap();
-                let other = model.devices.values().find(|d| d.id != crate::cec::catalog::BOARD_AUDIO);
-                model.devices.get("tv").or(other).map(|d| d.name().to_string())
-            };
             json!({
-                "id": format!("cec{}", app.hdmi),
-                "hdmi": app.hdmi + 1,
-                "device": app.device,
+                "id": format!("cec{}", app.hdmi()),
+                "hdmi": app.hdmi() + 1,
+                "device": app.device(),
                 "name": app.name(),
                 "enabled": app.port().enabled,
                 "started": app.running(),
-                "up": app.bus.is_up(),
-                "tv": tv,
+                "up": app.bus_up(),
+                "tv": app.tv_name(),
             })
         })
         .collect();
@@ -107,12 +99,12 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         "version": crate::VERSION,
         "ports": ports,
         "pairing_secs_left": board.bluetooth.pairing_secs_left(crate::cec::gateway::now()),
-        "keys_port": main.keys_port().hdmi + 1,
-        "mqtt": { "enabled": cfg.mqtt.enabled, "broker": live.mqtt_broker.lock().unwrap().clone() },
+        "keys_port": main.keys_port().hdmi() + 1,
+        "mqtt": { "enabled": cfg.mqtt.enabled, "broker": live.mqtt().broker() },
         "bluetooth_adapter": cfg.bluetooth.adapter,
         "bluetooth_name": cfg.name,
         "password": !cfg.web.password.is_empty(),
-        "peers": live.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
+        "peers": live.peers(),
     }))
 }
 
@@ -123,7 +115,7 @@ struct EnabledReq {
 
 /// Enable or disable an HDMI port (`cecN`): its adapter opens or closes at once.
 async fn set_enabled(State(board): State<Arc<Board>>, Path(id): Path<String>, Json(req): Json<EnabledReq>) -> Response {
-    let Some(app) = board.gateways.iter().find(|a| format!("cec{}", a.hdmi) == id) else {
+    let Some(app) = board.gateways.iter().find(|a| format!("cec{}", a.hdmi()) == id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if app.port().enabled == req.enabled {
@@ -148,8 +140,7 @@ async fn save_port(app: &Arc<App>, change: impl FnOnce(&mut crate::domain::setti
     if let Err(e) = flush(app).await {
         return refused(&e);
     }
-    app.model.lock().unwrap().catalog_dirty = true; // names, key buttons
-    app.emit(Vec::new());
+    app.catalog_changed(); // names, key buttons
     if app.port().needs_reopen(&old) {
         app.reopen();
     }
@@ -171,7 +162,7 @@ fn refused(error: &str) -> Response {
 }
 
 async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
-    let rx = app.events.subscribe();
+    let rx = app.subscribe_events();
     let stream = stream::unfold(rx, |mut rx| async move {
         loop {
             match rx.recv().await {
@@ -192,15 +183,9 @@ async fn command(State(app): State<Arc<App>>, Json(cmd): Json<crate::mqtt::peerl
 }
 
 async fn forget(State(app): State<Arc<App>>, Path(id): Path<String>) -> StatusCode {
-    let removed = {
-        let mut model = app.model.lock().unwrap();
-        let catalog = model.catalog();
-        model.devices.remove(&id).and_then(|_| catalog.devices.into_iter().find(|d| d.id == id))
-    };
-    let Some(device) = removed else { return StatusCode::NOT_FOUND };
+    let Some(device) = app.forget_device(&id) else { return StatusCode::NOT_FOUND };
     crate::mqtt::cec::forget(&app, &device).await;
-    app.model.lock().unwrap().catalog_dirty = true;
-    app.emit(Vec::new());
+    app.catalog_changed();
     StatusCode::NO_CONTENT
 }
 
@@ -210,14 +195,11 @@ struct NameReq {
 }
 
 async fn rename(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): Json<NameReq>) -> StatusCode {
-    {
-        let mut model = app.model.lock().unwrap();
-        let Some(dev) = model.devices.get_mut(&id) else { return StatusCode::NOT_FOUND };
-        dev.user_name = req.name.trim().chars().take(40).collect();
-        model.catalog_dirty = true;
+    if app.rename_device(&id, &req.name) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::NOT_FOUND
     }
-    app.emit(Vec::new());
-    StatusCode::NO_CONTENT
 }
 
 /// A port's settings; the board settings are shown but only change through `/api/config`.
@@ -245,8 +227,7 @@ async fn put_board_config(State(board): State<Arc<Board>>, Json(page): Json<TvPa
         return refused(&e);
     }
     for (app, (tv_name, port)) in board.gateways.iter().zip(old) {
-        app.model.lock().unwrap().catalog_dirty = true; // the name in Home Assistant
-        app.notify();
+        app.catalog_changed(); // the name in Home Assistant
         if app.cfg().tv_name() != tv_name || app.port().device_type != port.device_type {
             app.reopen();
         }

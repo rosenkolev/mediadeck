@@ -124,16 +124,7 @@ fn target_for(app: &App, code: KeyCode) -> Option<Target> {
     let cfg = app.cfg();
     let evdev_name = format!("{code:?}");
     let key = cfg.keys.keymap.get(&evdev_name).map(String::as_str).or_else(|| default_key(code))?;
-    let model = app.model.lock().unwrap();
-    let volume_device = if model.devices.contains_key("audio") { "audio" } else { "tv" };
-    let target_device = match cfg.keys.target.as_str() {
-        "source" => model
-            .source
-            .and_then(|p| model.devices.values().find(|d| d.phys == Some(p) && d.live.la.is_some()))
-            .map(|d| d.id.clone())
-            .unwrap_or_else(|| "tv".into()),
-        other => other.to_string(),
-    };
+    let (volume_device, target_device) = app.key_targets(&cfg.keys.target);
     let mut t = Target::default();
     match key {
         "volume_up" | "volume_down" | "mute" => {
