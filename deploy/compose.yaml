@@ -1,7 +1,7 @@
-# MediaDeck. Web page on http://<host>:8780 (the HDMI-CEC page on /tv/ for now).
+# MediaDeck. Web page on http://<host>:8780.
 services:
   mediadeck:
-    image: ghcr.io/rosenkolev/mediadeck:edge
+    image: ghcr.io/rosenkolev/mediadeck:latest
     container_name: mediadeck
     restart: unless-stopped
     # Host network: Home Assistant and Music Assistant find the DLNA player (SSDP).
