@@ -26,6 +26,7 @@ mod web;
 
 pub use audio::fake_cards::FakeCards;
 pub use bluetooth::fake_bluez::{FakeBluez, FakePhones};
+pub use bluetooth::input::FakeKeyboards;
 pub use cec::fake_tv::FakeTv;
 pub use cec::sys::Found as CecAdapter;
 pub use domain::settings::Overrides;
@@ -41,6 +42,15 @@ pub struct Start {
     pub cec: Cec,
     pub bluez: Bluez,
     pub sound: Sound,
+    pub input: Input,
+}
+
+/// Where phone keyboards are read from.
+pub enum Input {
+    /// The board's input devices (`/dev/input`).
+    Evdev,
+    /// Fake phone keyboards, for tests.
+    Fake(FakeKeyboards),
 }
 
 /// The sound cards MediaDeck plays on.
@@ -77,12 +87,20 @@ pub fn board(data_dir: PathBuf) -> Start {
     let peeked = infrastructure::settings_file::SettingsFile::new(&data_dir).peek();
     let web_port = overrides.web_port.or(peeked.map(|s| s.web.port)).unwrap_or(8780);
     let privilege = privilege::drop_root(&data_dir, web_port, &paths);
-    Start { data_dir, overrides, privilege, cec: Cec::Kernel(cec_adapters), bluez: Bluez::System, sound: Sound::Alsa }
+    Start {
+        data_dir,
+        overrides,
+        privilege,
+        cec: Cec::Kernel(cec_adapters),
+        bluez: Bluez::System,
+        sound: Sound::Alsa,
+        input: Input::Evdev,
+    }
 }
 
 /// Run until `stop` completes, then save and stop. Needs a tokio runtime with time and I/O.
 pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
-    let Start { data_dir, overrides, privilege, cec, bluez, sound } = start;
+    let Start { data_dir, overrides, privilege, cec, bluez, sound, input } = start;
     let (adapters, cec_devices) = cec_ports(cec);
     // Each part keeps its own data folder.
     let (audio_dir, cec_dir) = (data_dir.join("audio"), data_dir.join("cec"));
@@ -169,7 +187,11 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     }
     // Phone keys go to the first running HDMI port.
     if let Some(main) = gateways.first().cloned() {
-        tokio::spawn(bluetooth::keys::run(main.clone(), bluetooth.clone()));
+        let inputs: std::sync::Arc<dyn bluetooth::input::InputDevices> = match input {
+            Input::Evdev => std::sync::Arc::new(bluetooth::input::Evdev),
+            Input::Fake(fake) => std::sync::Arc::new(fake),
+        };
+        tokio::spawn(bluetooth::keys::run(main.clone(), bluetooth.clone(), inputs));
         tokio::spawn(cec::gateway::report_phones(main.clone(), bluetooth.subscribe()));
         let ports = gateways.clone();
         tokio::spawn(on_change(bluetooth.watch(), move || ports.iter().for_each(|gw| gw.notify())));

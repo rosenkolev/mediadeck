@@ -2,9 +2,10 @@
 //! through the host's BlueZ; its keys become CEC remote keys (design 8.3).
 
 use crate::application::bluetooth::Bluetooth;
+use crate::bluetooth::input::{Candidate, InputDevices, Presses};
 use crate::cec::gateway::{App, Level, Problem};
 use crate::mqtt::peerlink::{Action, Command, Key, Target, Volume};
-use evdev::{AttributeSetRef, BusType, EventSummary, KeyCode};
+use evdev::KeyCode;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -18,11 +19,11 @@ fn paired_phones(bluetooth: &Bluetooth) -> HashSet<String> {
 /// How long an input device that is not a paired phone is left alone.
 const RECHECK: Duration = Duration::from_secs(60);
 
-pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>) {
+pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>, inputs: Arc<dyn InputDevices>) {
     while !app.cfg().keys.enabled {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
-    if std::fs::read_dir("/dev/input").is_err() {
+    if !inputs.present() {
         let problem = if crate::infrastructure::environment::home_assistant() {
             Problem::new("hid", Level::Info, "Phone keys are off", "Home Assistant apps get no input devices.")
         } else {
@@ -41,23 +42,19 @@ pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>) {
             continue;
         }
         rejected.retain(|_, at| at.elapsed() < RECHECK);
-        let candidates: Vec<(PathBuf, evdev::Device)> = evdev::enumerate()
-            .filter(|(path, d)| {
-                !open.lock().unwrap().contains(path) && !rejected.contains_key(path) && has_remote_keys(d)
-            })
+        let candidates: Vec<Candidate> = inputs
+            .scan()
+            .into_iter()
+            .filter(|c| !open.lock().unwrap().contains(&c.path) && !rejected.contains_key(&c.path))
             .collect();
         let phones = paired_phones(&bluetooth);
-        for (path, mut device) in candidates {
-            if !wanted(&app, &device, &phones) {
+        for Candidate { path, name, unique, bluetooth } in candidates {
+            if !wanted(&app, &name, &unique, bluetooth, &phones) {
                 rejected.insert(path, Instant::now());
                 continue;
             }
-            let name = device.name().unwrap_or("input device").to_string();
-            if let Err(e) = device.grab() {
-                log::warn!("{name}: cannot take the keys for this app only: {e}");
-            }
-            let stream = match device.into_event_stream() {
-                Ok(s) => s,
+            let presses = match inputs.open(&path) {
+                Ok(p) => p,
                 Err(e) => {
                     log::warn!("{name}: {e}");
                     continue;
@@ -68,7 +65,7 @@ pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>) {
             open.lock().unwrap().insert(path.clone());
             let (app, open) = (app.clone(), open.clone());
             tokio::spawn(async move {
-                read(&app, stream).await;
+                read(&app, presses).await;
                 log::info!("\"{name}\" disconnected");
                 keyboard_event(&app, &name, false);
                 open.lock().unwrap().remove(&path);
@@ -86,55 +83,38 @@ fn keyboard_event(app: &Arc<App>, name: &str, connected: bool) {
     app.keys_port().emit(vec![event]);
 }
 
-fn has_remote_keys(device: &evdev::Device) -> bool {
-    device.supported_keys().is_some_and(takes_keys)
-}
-
-/// Also nodes with only power keys: Linux splits a phone's keyboard into several input devices,
-/// and the host shuts down or sleeps on a power key from a "System Control" one left to it.
-fn takes_keys(keys: &AttributeSetRef<KeyCode>) -> bool {
-    [KeyCode::KEY_UP, KeyCode::KEY_VOLUMEUP, KeyCode::KEY_POWER, KeyCode::KEY_SLEEP, KeyCode::KEY_SUSPEND]
-        .iter()
-        .any(|k| keys.contains(*k))
-}
-
 /// Devices listed in `hid.devices`, and Bluetooth input devices of paired phones (design
 /// 8.3). Not the host's own Bluetooth keyboards, and not the "(AVRCP)" input BlueZ creates
 /// for a phone that streams to a speaker: those keys belong to the host.
-fn wanted(app: &App, device: &evdev::Device, phones: &HashSet<String>) -> bool {
-    let uniq = device.unique_name().unwrap_or_default().to_lowercase();
-    if app.cfg().keys.devices.iter().any(|d| d.to_lowercase() == uniq) {
+fn wanted(app: &App, name: &str, unique: &str, bluetooth: bool, phones: &HashSet<String>) -> bool {
+    if app.cfg().keys.devices.iter().any(|d| d.to_lowercase() == unique) {
         return true;
     }
-    let avrcp = device.name().is_some_and(|n| n.ends_with("(AVRCP)"));
-    device.input_id().bus_type() == BusType::BUS_BLUETOOTH && !avrcp && phones.contains(&uniq)
+    let avrcp = name.ends_with("(AVRCP)");
+    bluetooth && !avrcp && phones.contains(unique)
 }
 
-async fn read(app: &Arc<App>, mut stream: evdev::EventStream) {
-    while let Ok(ev) = stream.next_event().await {
+async fn read(app: &Arc<App>, mut presses: Presses) {
+    while let Some(code) = presses.recv().await {
         if !app.cfg().keys.enabled {
             return; // phone keys turned off: let the device go
         }
-        // Presses only: the TV repeats a held key itself.
-        if let EventSummary::Key(_, code, 1) = ev.destructure() {
-            let app = &app.keys_port();
-            if let Some(target) = target_for(app, code) {
-                // For the web UI's events and MQTT: what the phone sent and where it went. Not
-                // a `key` event of a device, so Home Assistant's device triggers stay the TV's.
-                log::info!("phone key {code:?} to {}", target.device);
-                let value = serde_json::json!({ "key": format!("{code:?}"), "to": target.device });
-                app.emit(vec![crate::mqtt::peerlink::Event {
-                    kind: "phone_key".into(),
-                    value: Some(value),
-                    ..Default::default()
-                }]);
-                let mut cmd =
-                    Command::new(format!("hid-{}", crate::cec::gateway::now_millis()), "phone", Action::Apply);
-                cmd.targets.push(target);
-                let reply = crate::cec::command::execute(app, cmd).await;
-                if !reply.ok {
-                    log::debug!("phone key {code:?}: {:?}", reply.results.first().and_then(|r| r.message.clone()));
-                }
+        let app = &app.keys_port();
+        if let Some(target) = target_for(app, code) {
+            // For the web UI's events and MQTT: what the phone sent and where it went. Not
+            // a `key` event of a device, so Home Assistant's device triggers stay the TV's.
+            log::info!("phone key {code:?} to {}", target.device);
+            let value = serde_json::json!({ "key": format!("{code:?}"), "to": target.device });
+            app.emit(vec![crate::mqtt::peerlink::Event {
+                kind: "phone_key".into(),
+                value: Some(value),
+                ..Default::default()
+            }]);
+            let mut cmd = Command::new(format!("hid-{}", crate::cec::gateway::now_millis()), "phone", Action::Apply);
+            cmd.targets.push(target);
+            let reply = crate::cec::command::execute(app, cmd).await;
+            if !reply.ok {
+                log::debug!("phone key {code:?}: {:?}", reply.results.first().and_then(|r| r.message.clone()));
             }
         }
     }
@@ -225,13 +205,5 @@ mod tests {
             assert!(crate::domain::cec::msg::key_code(default_key(code).unwrap()).is_some());
         }
         assert_eq!(default_key(KeyCode::KEY_A), None);
-    }
-
-    #[test]
-    fn power_only_devices_are_taken_from_the_host() {
-        let set = |keys: &[KeyCode]| keys.iter().copied().collect::<evdev::AttributeSet<KeyCode>>();
-        assert!(takes_keys(&set(&[KeyCode::KEY_POWER, KeyCode::KEY_SLEEP, KeyCode::KEY_WAKEUP])));
-        assert!(takes_keys(&set(&[KeyCode::KEY_VOLUMEUP])));
-        assert!(!takes_keys(&set(&[KeyCode::BTN_LEFT])));
     }
 }

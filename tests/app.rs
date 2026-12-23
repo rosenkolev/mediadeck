@@ -1,9 +1,15 @@
 //! MediaDeck as a whole: the real program, in this process, used through its web page API.
-//! Phones, sound cards and TVs are fake (`FakePhones`, `FakeCards`, `FakeTv`).
+//! Phones, their keyboards, sound cards and TVs are fake (`FakePhones`, `FakeKeyboards`,
+//! `FakeCards`, `FakeTv`); MQTT goes to a small broker of the tests (`support/broker.rs`).
 
-use mediadeck::{Bluez, Cec, FakeBluez, FakeCards, FakePhones, FakeTv, Overrides, Privilege, Sound, Start};
+mod support;
+
+use mediadeck::{
+    Bluez, Cec, FakeBluez, FakeCards, FakeKeyboards, FakePhones, FakeTv, Input, Overrides, Privilege, Sound, Start,
+};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use support::broker::Broker;
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a change may take to show in the state.
@@ -30,6 +36,7 @@ struct Deck {
     data: PathBuf,
     phones: FakePhones,
     cards: FakeCards,
+    keyboards: FakeKeyboards,
 }
 
 impl Deck {
@@ -45,11 +52,11 @@ impl Deck {
     }
 
     /// With a TV on HDMI 1 (/tv/cec0).
-    fn start_with_tv(name: &str, tv: &FakeTv) -> Deck {
+    fn start_with_tv(name: &str, tv: &FakeTv, overrides: Overrides) -> Deck {
         let data = std::env::temp_dir().join(format!("mediadeck-it-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        Deck::start_in(data, Overrides::default(), FakePhones::new(), vec![tv.clone()])
+        Deck::start_in(data, overrides, FakePhones::new(), vec![tv.clone()])
     }
 
     fn start_in(
@@ -59,7 +66,9 @@ impl Deck {
         tvs: Vec<FakeTv>,
     ) -> Deck {
         let port = free_port();
-        let overrides = Overrides { web_port: Some(port), mqtt_enabled: Some(false), ..overrides };
+        let mqtt_enabled = overrides.mqtt_enabled.or(Some(false));
+        let overrides = Overrides { web_port: Some(port), mqtt_enabled, ..overrides };
+        let keyboards = FakeKeyboards::new();
         let cards = FakeCards::new(&[(DEFAULT_CARD, "System default"), (JACK, "Jack"), (USB, "USB")]);
         let start = Start {
             data_dir: data.clone(),
@@ -68,6 +77,7 @@ impl Deck {
             cec: Cec::Fake(tvs),
             bluez: Bluez::Fake(bluez),
             sound: Sound::Fake(cards.clone()),
+            input: Input::Fake(keyboards.clone()),
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
@@ -76,7 +86,7 @@ impl Deck {
                 let _ = stopped.await;
             }));
         });
-        let deck = Deck { stop: Some(stop), thread: Some(thread), port, data, phones, cards };
+        let deck = Deck { stop: Some(stop), thread: Some(thread), port, data, phones, cards, keyboards };
         deck.wait_until_up();
         deck
     }
@@ -458,7 +468,7 @@ fn tv_when(what: &str, ready: impl Fn() -> bool) {
 #[test]
 fn the_page_turns_the_tv_off() {
     let tv = FakeTv::new();
-    let deck = Deck::start_with_tv("tv-off", &tv);
+    let deck = Deck::start_with_tv("tv-off", &tv, Overrides::default());
     deck.tv_device("tv");
     tv_when("the page shows the TV on", || deck.json("/tv/cec0/api/state")["state"]["devices"]["tv"]["power"] == "on");
     let ports = deck.json("/tv/api/ports");
@@ -470,7 +480,7 @@ fn the_page_turns_the_tv_off() {
 #[test]
 fn the_page_turns_the_receiver_up() {
     let tv = FakeTv::with_receiver();
-    let deck = Deck::start_with_tv("receiver-volume", &tv);
+    let deck = Deck::start_with_tv("receiver-volume", &tv, Overrides::default());
     deck.tv_device("audio");
     let before = tv.receiver_volume().unwrap();
     deck.tv_command(serde_json::json!({ "device": "audio", "volume": "up" }));
@@ -480,7 +490,7 @@ fn the_page_turns_the_receiver_up() {
 #[test]
 fn the_receiver_turns_on_when_a_phone_connects() {
     let tv = FakeTv::with_receiver();
-    let deck = Deck::start_with_tv("receiver-on", &tv);
+    let deck = Deck::start_with_tv("receiver-on", &tv, Overrides::default());
     deck.tv_device("audio");
     deck.link_tv();
     assert!(!tv.receiver_on());
@@ -491,7 +501,7 @@ fn the_receiver_turns_on_when_a_phone_connects() {
 #[test]
 fn the_tv_remote_pauses_the_phone() {
     let tv = FakeTv::new();
-    let deck = Deck::start_with_tv("tv-remote", &tv);
+    let deck = Deck::start_with_tv("tv-remote", &tv, Overrides::default());
     deck.tv_device("tv");
     deck.link_tv();
     deck.pair(PIXEL, "Pixel 9");
@@ -500,4 +510,73 @@ fn the_tv_remote_pauses_the_phone() {
     tv.press(REMOTE_PAUSE);
     deck.state_when("the phone is paused", |s| s["source"] == "idle");
     assert!(deck.phones.asked().contains(&format!("{PIXEL} pause")), "{:?}", deck.phones.asked());
+}
+
+#[test]
+fn a_paired_phones_keyboard_works_the_tv() {
+    let tv = FakeTv::with_receiver();
+    let deck = Deck::start_with_tv("phone-keys", &tv, Overrides::default());
+    deck.tv_device("tv");
+    deck.keyboards.connect(GALAXY, "Not paired");
+    deck.pair(PIXEL, "Pixel 9");
+    deck.keyboards.connect(PIXEL, "Pixel 9");
+    tv_when("the board reads the phone's keyboard", || deck.keyboards.is_read(PIXEL));
+    assert!(!deck.keyboards.is_read(GALAXY), "a keyboard of a phone that is not paired is left alone");
+
+    deck.keyboards.press(PIXEL, evdev::KeyCode::KEY_UP);
+    tv_when("the TV gets the up key", || tv.sent().iter().any(|f| f == "40:44:01"));
+    deck.tv_device("audio");
+    let before = tv.receiver_volume().unwrap();
+    deck.keyboards.press(PIXEL, evdev::KeyCode::KEY_VOLUMEUP);
+    tv_when("the volume key reaches the receiver", || tv.receiver_volume() > Some(before));
+}
+
+/// MQTT to the test broker.
+fn mqtt_to(broker: &Broker) -> Overrides {
+    let host = Some("127.0.0.1".to_string());
+    Overrides { mqtt_enabled: Some(true), mqtt_host: host, mqtt_port: Some(broker.port()), ..Default::default() }
+}
+
+/// The board's availability topic (its last will), once the board connected.
+fn board_availability(broker: &Broker) -> String {
+    let started = Instant::now();
+    loop {
+        let board = broker.retained_topics("mediadeck/+/availability").into_iter().find(|t| !t.contains("_tv_"));
+        if let Some(topic) = board.filter(|t| broker.retained(t).as_deref() == Some("online")) {
+            return topic;
+        }
+        assert!(started.elapsed() < SETTLE_TIMEOUT, "the board never went online");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn home_assistant_sees_the_board_through_one_connection() {
+    let broker = Broker::start();
+    let tv = FakeTv::new();
+    let deck = Deck::start_with_tv("mqtt-board", &tv, mqtt_to(&broker));
+    let board = board_availability(&broker);
+    tv_when("the TV's power entity is announced", || {
+        !broker.retained_topics("homeassistant/+/+/tv_power/config").is_empty()
+    });
+    let topic = &broker.retained_topics("homeassistant/+/+/tv_power/config")[0];
+    let config: serde_json::Value = serde_json::from_str(&broker.retained(topic).unwrap()).unwrap();
+    assert_eq!(config["availability"][0]["topic"], board, "TV entities go offline with the board");
+    assert_eq!(broker.connections(), 1, "the sound and the HDMI port share one connection");
+    deck.stop();
+    tv_when("the last will marks the board offline", || broker.retained(&board).as_deref() == Some("offline"));
+}
+
+#[test]
+fn home_assistant_sets_the_volume() {
+    let broker = Broker::start();
+    let deck = Deck::start("mqtt-volume", mqtt_to(&broker));
+    let base = board_availability(&broker).trim_end_matches("/availability").to_string();
+    // The state is published after the commands are subscribed.
+    tv_when("the board publishes its state", || broker.retained(&format!("{base}/state")).is_some());
+    broker.publish(&format!("{base}/cmd/volume"), "40");
+    deck.state_when("the volume follows Home Assistant", |s| s["volume"] == 40);
+    tv_when("the new volume is published", || {
+        broker.retained(&format!("{base}/state")).is_some_and(|s| s.contains("\"volume\":40"))
+    });
 }

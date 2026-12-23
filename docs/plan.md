@@ -182,6 +182,14 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   power, input, volume and system audio. The whole-app tests turn the TV off and the receiver up
   from the page, turn the receiver on when a phone connects, and pause the phone with the TV
   remote.
+- **Input devices behind one seam** (`bluetooth/input.rs`, `InputDevices`): evdev on the board,
+  `FakeKeyboards` in tests. A paired phone's keyboard works the TV and the receiver; a keyboard of
+  a phone that is not paired is left alone.
+- **A test MQTT broker** (`tests/support/broker.rs`): MQTT 3.1.1 over TCP, with last wills and
+  retained messages, so the real MQTT code runs in the tests unchanged. The tests check one
+  connection for the board, that TV entities go offline with the board's last will, and a volume
+  set by Home Assistant. Every piece of hardware now has a fake except GStreamer, which comes
+  with video.
 - **Audio groups, without the page yet.** The rules are in `domain/players.rs`. Each player has its own
   sound owner, status and open outputs (`audio/players.rs`), and its own DLNA renderer. The main volume
   of older settings files becomes a group of the outputs that were on. Phones, the TV link and the old
@@ -208,8 +216,6 @@ Still open:
 
 - **`audio` and `cec` still share large state structs.** They split into handles with the audio
   groups (phase 1), when the sound part gets its new shape anyway.
-- **Fakes for phone keys (evdev) and the MQTT broker,** the last hardware without one
-  ([ADR 0001](adr/0001-layers-and-module-handles.md)).
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with
