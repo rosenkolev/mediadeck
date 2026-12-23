@@ -181,13 +181,14 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   playback starts") follow that player's playback. TV remote keys still reach only a phone.
 - **SSDP goodbye.** A renderer whose player is removed, or whose id changes, sends `ssdp:byebye`
   at once, and a new one `ssdp:alive`. All renderers say goodbye when MediaDeck stops.
+- **One MQTT connection** (`mqtt/hub.rs`). The sound and each HDMI port are parts of it and get the
+  messages of their own subscriptions. Its last will marks the board offline. Every Home Assistant
+  entity of a port lists that topic first, then the port's own availability, which the port sets
+  offline when it stops; peers still read the port's topic. If MediaDeck crashes, a port's own
+  topic stays "online", but its entities still go unavailable through the board's topic.
 
 Still open:
 
-- **Two MQTT connections.** The sound and each HDMI port still connect on their own. MQTT allows one
-  offline message (last will) per connection, and Home Assistant shows each port as its own device
-  with its own availability. One connection needs one availability for all of them: a change to the
-  Home Assistant entities, best made together with the new page.
 - **`audio` and `cec` still share large state structs.** They split into handles with the audio
   groups (phase 1), when the sound part gets its new shape anyway.
 - **Fake BlueZ, ALSA and CEC adapters** for whole-app tests with phones and a TV.

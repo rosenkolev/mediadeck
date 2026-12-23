@@ -2,9 +2,9 @@
 
 use crate::cec::catalog::BUS;
 use crate::cec::gateway::{App, Level, Peer};
-use crate::domain::settings::Mqtt as MqttConfig;
+use crate::mqtt::hub::{Link, Note};
 use crate::mqtt::peerlink::{Action, Command, Info, RepeatFilter, Target};
-use rumqttc::{AsyncClient, Event, EventLoop, Packet, QoS};
+use rumqttc::QoS;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -14,101 +14,103 @@ use std::time::{Duration, Instant};
 /// no longer offered are removed then.
 const RETAINED_WINDOW: Duration = Duration::from_secs(3);
 
-fn connect(app: &App, mqtt: &MqttConfig) -> (AsyncClient, EventLoop) {
-    let options = crate::mqtt::connection::options(&app.node, mqtt, &format!("{}/availability", app.base));
-    AsyncClient::new(options, 128)
-}
-
 /// `<prefix>/<component>/<node>/<object>/config`: every discovery config of this node.
 fn own_discovery(app: &App, prefix: &str) -> String {
     format!("{prefix}/+/{}/+/config", app.node)
 }
 
 pub async fn run(app: Arc<App>) {
-    let configured = app.cfg().mqtt.clone();
-    let Some(mqtt) = crate::mqtt::connection::broker(&configured, |p| app.set_problem(p)).await else { return };
-    let (client, mut eventloop) = connect(&app, &mqtt);
-    *app.mqtt.lock().unwrap() = Some(client.clone());
-    app.spawn(publisher(app.clone(), client.clone()));
-    app.spawn(event_publisher(app.clone(), client.clone()));
+    let Some(hub) = app.hub.get().cloned() else { return };
+    let prefix = app.cfg().mqtt.discovery_prefix.clone();
+    let (link, mut notes) = hub.join();
+    *app.mqtt.lock().unwrap() = Some(link.clone());
+    app.spawn(publisher(app.clone(), link.clone()));
+    app.spawn(event_publisher(app.clone(), link.clone()));
 
     let mut repeats = RepeatFilter::new(Duration::from_secs(60));
-    loop {
-        match eventloop.poll().await {
-            Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                log::info!("mqtt connected to {}:{}", mqtt.host, mqtt.port);
+    while let Some(note) = notes.recv().await {
+        match note {
+            Note::Connected(broker) => {
                 app.clear_problem("mqtt");
-                *app.mqtt_broker.lock().unwrap() = Some(format!("{}:{}", mqtt.host, mqtt.port));
-                // Own task: publishing waits for room in the queue that only this loop empties.
-                let (app, client, prefix) = (app.clone(), client.clone(), mqtt.discovery_prefix.clone());
+                *app.mqtt_broker.lock().unwrap() = Some(broker);
+                // Own task: publishing waits for room in the queue that only the hub empties.
+                let (app, link, prefix) = (app.clone(), link.clone(), prefix.clone());
                 let task = app.clone();
-                task.spawn(async move { announce(&app, &client, &prefix).await });
+                task.spawn(async move { announce(&app, &link, &prefix).await });
             }
-            Ok(Event::Incoming(Packet::Publish(p))) => {
-                on_publish(&app, &client, &mut repeats, &p.topic, &p.payload, p.retain);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                log::debug!("mqtt: {e}");
+            Note::Lost(problem) => {
                 *app.mqtt_broker.lock().unwrap() = None;
-                let (problem, retry) = crate::mqtt::connection::failure(&e, &mqtt);
                 app.set_problem(problem);
-                tokio::time::sleep(retry).await;
             }
+            Note::Message { topic, payload, retain } => on_publish(&app, &link, &mut repeats, &topic, &payload, retain),
         }
     }
 }
 
+/// The port stops: peers see it offline, and its subscriptions end.
+pub fn leave(app: &App) {
+    let Some(link) = app.mqtt.lock().unwrap().take() else { return };
+    let topic = format!("{}/availability", app.base);
+    tokio::spawn(async move {
+        link.publish(topic, QoS::AtLeastOnce, true, "offline").await;
+        link.leave();
+    });
+}
+
 /// A port that is turned off: remove what an earlier run left on the broker (its peer
-/// announcement, state and Home Assistant entities), then disconnect.
+/// announcement, state and Home Assistant entities).
 pub async fn retire(app: Arc<App>) {
-    let Some(mqtt) = crate::mqtt::connection::broker_now(&app.cfg().mqtt).await else { return };
-    let (client, mut eventloop) = connect(&app, &mqtt);
-    let base = app.base.clone();
+    let Some(hub) = app.hub.get().cloned() else { return };
+    let (link, mut notes) = hub.join();
+    let filter = own_discovery(&app, &app.cfg().mqtt.discovery_prefix);
     let mut found: HashSet<String> = HashSet::new();
+    let mut connected = false;
     let deadline = tokio::time::sleep(RETAINED_WINDOW * 2);
     tokio::pin!(deadline);
     loop {
         tokio::select! {
             _ = &mut deadline => break,
-            ev = eventloop.poll() => match ev {
-                Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    let _ = client.subscribe(own_discovery(&app, &mqtt.discovery_prefix), QoS::AtMostOnce).await;
+            note = notes.recv() => match note {
+                Some(Note::Connected(_)) => {
+                    connected = true;
+                    link.subscribe(filter.clone(), QoS::AtMostOnce).await;
                 }
-                Ok(Event::Incoming(Packet::Publish(p))) if p.retain && !p.payload.is_empty() => {
-                    found.insert(p.topic.clone());
+                Some(Note::Message { topic, payload, retain }) if retain && !payload.is_empty() => {
+                    found.insert(topic);
                 }
-                Ok(_) => {}
-                Err(_) => return, // no broker: nothing to clean now
+                Some(_) => {}
+                None => break,
             },
         }
     }
-    let topics = [crate::mqtt::peerlink::discovery_topic(&app.node)]
-        .into_iter()
-        .chain(["availability", "state", "devices", "problems"].map(|t| format!("{base}/{t}")))
-        .chain(found);
-    for topic in topics {
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
+    if connected {
+        let base = app.base.clone();
+        let topics = [crate::mqtt::peerlink::discovery_topic(&app.node)]
+            .into_iter()
+            .chain(["availability", "state", "devices", "problems"].map(|t| format!("{base}/{t}")))
+            .chain(found);
+        for topic in topics {
+            link.publish(topic, QoS::AtLeastOnce, true, "").await;
+        }
+        log::info!("HDMI {}: turned off; its Home Assistant entities and peer announcement are removed", app.hdmi + 1);
     }
-    let _ = client.disconnect().await;
-    // Send the queued messages and the disconnect.
-    let _ = tokio::time::timeout(Duration::from_secs(5), async { while eventloop.poll().await.is_ok() {} }).await;
-    log::info!("HDMI {}: turned off; its Home Assistant entities and peer announcement are removed", app.hdmi + 1);
+    // No broker: nothing to clean now.
+    link.leave();
 }
 
-async fn announce(app: &App, client: &AsyncClient, prefix: &str) {
+async fn announce(app: &App, client: &Link, prefix: &str) {
     let base = &app.base;
     app.published.lock().unwrap().retained.clear();
-    let _ = client.subscribe(format!("{base}/cmd"), QoS::AtLeastOnce).await;
-    let _ = client.subscribe(format!("{base}/ha/#"), QoS::AtMostOnce).await;
-    let _ = client.subscribe(format!("{}/+", crate::mqtt::peerlink::DISCOVERY_ROOT), QoS::AtLeastOnce).await;
-    let _ = client.subscribe(own_discovery(app, prefix), QoS::AtMostOnce).await;
+    client.subscribe(format!("{base}/cmd"), QoS::AtLeastOnce).await;
+    client.subscribe(format!("{base}/ha/#"), QoS::AtMostOnce).await;
+    client.subscribe(format!("{}/+", crate::mqtt::peerlink::DISCOVERY_ROOT), QoS::AtLeastOnce).await;
+    client.subscribe(own_discovery(app, prefix), QoS::AtMostOnce).await;
     let info = serde_json::to_string(&app.info()).unwrap_or_default();
-    let _ = client.publish(crate::mqtt::peerlink::discovery_topic(&app.node), QoS::AtLeastOnce, true, info).await;
-    let _ = client.publish(format!("{base}/availability"), QoS::AtLeastOnce, true, "online").await;
+    client.publish(crate::mqtt::peerlink::discovery_topic(&app.node), QoS::AtLeastOnce, true, info).await;
+    client.publish(format!("{base}/availability"), QoS::AtLeastOnce, true, "online").await;
     // A restarted broker may have lost the retained topics.
     let state = serde_json::to_string(&app.model.lock().unwrap().state(app.bus.is_up())).unwrap_or_default();
-    let _ = client.publish(format!("{base}/state"), QoS::AtLeastOnce, true, state).await;
+    client.publish(format!("{base}/state"), QoS::AtLeastOnce, true, state).await;
     let problems: Vec<String> =
         app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
     let _ = client
@@ -122,25 +124,18 @@ async fn announce(app: &App, client: &AsyncClient, prefix: &str) {
     publish_catalog(app, client, true).await;
     // Entities left by an earlier run (another prefix is not seen; a removed device is).
     tokio::time::sleep(RETAINED_WINDOW).await;
-    let _ = client.unsubscribe(own_discovery(app, prefix)).await;
+    client.unsubscribe(own_discovery(app, prefix)).await;
     let stale: Vec<String> = {
         let mut p = app.published.lock().unwrap();
         let retained = std::mem::take(&mut p.retained);
         retained.difference(&p.topics).cloned().collect()
     };
     for topic in stale {
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
+        client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
 }
 
-fn on_publish(
-    app: &Arc<App>,
-    client: &AsyncClient,
-    repeats: &mut RepeatFilter,
-    topic: &str,
-    payload: &[u8],
-    retain: bool,
-) {
+fn on_publish(app: &Arc<App>, client: &Link, repeats: &mut RepeatFilter, topic: &str, payload: &[u8], retain: bool) {
     let base = &app.base;
     if topic == format!("{base}/cmd") {
         if retain {
@@ -185,7 +180,7 @@ fn on_publish(
     }
 }
 
-fn on_peer_info(app: &App, client: &AsyncClient, node: &str, payload: &[u8]) {
+fn on_peer_info(app: &App, client: &Link, node: &str, payload: &[u8]) {
     if node == app.node || !crate::mqtt::peerlink::valid_node(node) {
         return;
     }
@@ -194,7 +189,7 @@ fn on_peer_info(app: &App, client: &AsyncClient, node: &str, payload: &[u8]) {
         let Some(base) = base else { return };
         let client = client.clone();
         tokio::spawn(async move {
-            let _ = client.unsubscribe(format!("{base}/availability")).await;
+            client.unsubscribe(format!("{base}/availability")).await;
         });
     };
     if payload.is_empty() {
@@ -221,7 +216,7 @@ fn on_peer_info(app: &App, client: &AsyncClient, node: &str, payload: &[u8]) {
         unsubscribe(old_base);
         let (client, base) = (client.clone(), info.base.clone());
         tokio::spawn(async move {
-            let _ = client.subscribe(format!("{base}/availability"), QoS::AtLeastOnce).await;
+            client.subscribe(format!("{base}/availability"), QoS::AtLeastOnce).await;
         });
     }
     app.notify();
@@ -272,7 +267,7 @@ fn ha_command(app: &Arc<App>, path: &str, payload: &str) {
 }
 
 /// State on every change (debounced); the catalog and HA discovery when they change.
-async fn publisher(app: Arc<App>, client: AsyncClient) {
+async fn publisher(app: Arc<App>, client: Link) {
     let mut rx = app.changed.subscribe();
     let (mut last_state, mut last_info, mut last_problems) = (String::new(), String::new(), String::new());
     loop {
@@ -283,7 +278,7 @@ async fn publisher(app: Arc<App>, client: AsyncClient) {
         publish_catalog(&app, &client, false).await;
         let state = serde_json::to_string(&app.model.lock().unwrap().state(app.bus.is_up())).unwrap_or_default();
         if state != last_state {
-            let _ = client.publish(format!("{}/state", app.base), QoS::AtLeastOnce, true, state.clone()).await;
+            client.publish(format!("{}/state", app.base), QoS::AtLeastOnce, true, state.clone()).await;
             last_state = state;
         }
         // A rename changes the announcement; problems feed the HA problem sensor.
@@ -298,13 +293,13 @@ async fn publisher(app: Arc<App>, client: AsyncClient) {
             app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
         let problems = serde_json::to_string(&problems).unwrap_or_default();
         if problems != last_problems {
-            let _ = client.publish(format!("{}/problems", app.base), QoS::AtLeastOnce, true, problems.clone()).await;
+            client.publish(format!("{}/problems", app.base), QoS::AtLeastOnce, true, problems.clone()).await;
             last_problems = problems;
         }
     }
 }
 
-async fn event_publisher(app: Arc<App>, client: AsyncClient) {
+async fn event_publisher(app: Arc<App>, client: Link) {
     let mut events = app.events.subscribe();
     loop {
         let e = match events.recv().await {
@@ -319,10 +314,10 @@ async fn event_publisher(app: Arc<App>, client: AsyncClient) {
             continue;
         }
         let text = serde_json::to_string(&e).unwrap_or_default();
-        let _ = client.publish(format!("{}/event", app.base), QoS::AtLeastOnce, false, text).await;
+        client.publish(format!("{}/event", app.base), QoS::AtLeastOnce, false, text).await;
         if let (Some(device), Some(key)) = (&e.device, &e.key) {
             let payload = json!({ "event_type": key }).to_string();
-            let _ = client.publish(format!("{}/key/{device}", app.base), QoS::AtMostOnce, false, payload).await;
+            client.publish(format!("{}/key/{device}", app.base), QoS::AtMostOnce, false, payload).await;
         }
     }
 }
@@ -339,7 +334,7 @@ pub struct Published {
 
 /// `devices` topic and HA discovery, when the catalog, the name, the address, the key buttons
 /// or the prefix changed (or `force`). Entities no longer offered get an empty config (removed).
-async fn publish_catalog(app: &App, client: &AsyncClient, force: bool) {
+async fn publish_catalog(app: &App, client: &Link, force: bool) {
     let catalog = app.model.lock().unwrap().catalog();
     let text = serde_json::to_string(&catalog).unwrap_or_default();
     let cfg = app.cfg();
@@ -364,12 +359,12 @@ async fn publish_catalog(app: &App, client: &AsyncClient, force: bool) {
         last.topics = now;
         gone
     };
-    let _ = client.publish(format!("{}/devices", app.base), QoS::AtLeastOnce, true, text).await;
+    client.publish(format!("{}/devices", app.base), QoS::AtLeastOnce, true, text).await;
     for (topic, payload) in entities {
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
+        client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
     }
     for topic in gone {
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
+        client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
 }
 
@@ -380,7 +375,7 @@ pub async fn forget(app: &App, device: &crate::mqtt::peerlink::Device) {
     let port = app.port();
     let catalog = crate::mqtt::peerlink::Devices { devices: vec![device.clone()] };
     for (topic, _) in discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &port.key_buttons) {
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
+        client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
 }
 
@@ -396,6 +391,7 @@ fn discovery(
     let (node, base) = (&app.node, &app.base);
     let controls = app.port().mqtt_controls;
     let state = format!("{base}/state");
+    let board = app.hub.get().map(|h| h.availability().to_string()).unwrap_or_default();
     let gateway_name = app.name();
     let gateway = json!({
         "identifiers": [node],
@@ -419,10 +415,13 @@ fn discovery(
                 "via_device": node,
             })
         };
+        // The board (last will of the one connection), the port (off while it is stopped), and
+        // for a device its own state.
         let availability = if d.id == BUS {
-            json!([{ "topic": format!("{base}/availability") }])
+            json!([{ "topic": board }, { "topic": format!("{base}/availability") }])
         } else {
             json!([
+                { "topic": board },
                 { "topic": format!("{base}/availability") },
                 { "topic": state, "value_template": format!("{{{{ 'online' if value_json.{dev_ref}.online else 'offline' }}}}") },
             ])

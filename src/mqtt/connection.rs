@@ -1,5 +1,5 @@
-//! What both MQTT clients share: finding the broker, the connection options and what a
-//! failed connection means.
+//! The MQTT connection's parts that need no running client: finding the broker, the
+//! connection options and what a failed connection means.
 
 use crate::domain::mqtt::{choose_broker, BrokerChoice};
 use crate::domain::problems::{Level, Problem};
@@ -36,14 +36,6 @@ pub async fn broker(configured: &Mqtt, report: impl Fn(Problem)) -> Option<Mqtt>
     }
 }
 
-/// One look for the broker; None also when there is none yet.
-pub async fn broker_now(configured: &Mqtt) -> Option<Mqtt> {
-    match look(configured).await {
-        BrokerChoice::Use(m) => Some(m),
-        _ => None,
-    }
-}
-
 async fn look(configured: &Mqtt) -> BrokerChoice {
     let home_assistant = crate::infrastructure::environment::home_assistant();
     let supervisor = tokio::task::spawn_blocking(crate::infrastructure::supervisor::mqtt_service).await.ok().flatten();
@@ -54,7 +46,7 @@ async fn look(configured: &Mqtt) -> BrokerChoice {
     choice
 }
 
-/// Options for one client, with `availability` set to "offline" when it drops.
+/// Options for the client, with `availability` set to "offline" when it drops.
 pub fn options(client_id: &str, mqtt: &Mqtt, availability: &str) -> MqttOptions {
     let mut opts = MqttOptions::new(client_id, mqtt.host.clone(), mqtt.port);
     opts.set_keep_alive(KEEP_ALIVE);

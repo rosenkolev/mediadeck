@@ -4,27 +4,29 @@ use crate::application::bluetooth::Command;
 use crate::audio::app::App;
 use crate::checks::Level;
 use crate::domain::players::output_id;
-use rumqttc::{AsyncClient, Event, Packet, QoS};
+use crate::mqtt::hub::{Hub, Link, Note};
+use rumqttc::QoS;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub async fn run(app: Arc<App>) {
-    let configured = app.cfg().mqtt.clone();
-    let Some(mqtt) = crate::mqtt::connection::broker(&configured, |p| app.set_problem(p)).await else { return };
-    let node = crate::audio::tv_link::node(&app);
-    let base = format!("mediadeck/{node}");
-    let avail = format!("{base}/availability");
+/// The sound's topics: `mediadeck/<node>`.
+pub fn base(app: &App) -> String {
+    format!("mediadeck/{}", crate::audio::tv_link::node(app))
+}
 
-    let opts = crate::mqtt::connection::options(&node, &mqtt, &avail);
-    let (client, mut events) = AsyncClient::new(opts, 64);
+pub async fn run(app: Arc<App>, hub: Hub) {
+    let prefix = app.cfg().mqtt.discovery_prefix.clone();
+    let node = crate::audio::tv_link::node(&app);
+    let base = base(&app);
+    let (link, mut notes) = hub.join();
 
     // Publish state on every change (debounced); re-announce entities when outputs change.
     {
         let app = app.clone();
-        let client = client.clone();
+        let link = link.clone();
         let topic = format!("{base}/state");
-        let (prefix, node, base) = (mqtt.discovery_prefix.clone(), node.clone(), base.clone());
+        let (prefix, node, base) = (prefix.clone(), node.clone(), base.clone());
         tokio::spawn(async move {
             let mut rx = app.changed.subscribe();
             let mut last = String::new();
@@ -37,99 +39,94 @@ pub async fn run(app: Arc<App>) {
                 let now = discovery_shape(&app);
                 if now != shape {
                     shape = now;
-                    publish_discovery(&app, &client, &prefix, &node, &base).await;
+                    publish_discovery(&app, &link, &prefix, &node, &base).await;
                 }
                 let payload = state_json(&app);
                 if payload != last {
-                    let _ = client.publish(&topic, QoS::AtMostOnce, true, payload.clone()).await;
+                    link.publish(&topic, QoS::AtMostOnce, true, payload.clone()).await;
                     last = payload;
                 }
             }
         });
     }
 
-    loop {
-        match events.poll().await {
-            Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                log::info!("mqtt connected to {}:{}", mqtt.host, mqtt.port);
+    while let Some(note) = notes.recv().await {
+        match note {
+            Note::Connected(broker) => {
                 app.clear_problem("mqtt");
-                *app.mqtt_broker.lock().unwrap() = Some(format!("{}:{}", mqtt.host, mqtt.port));
-                // In its own task: publishing waits for room in the client queue, which only
-                // this loop empties. Awaiting it here could block the loop on itself.
-                let (app, client) = (app.clone(), client.clone());
-                let (prefix, node, base, avail) =
-                    (mqtt.discovery_prefix.clone(), node.clone(), base.clone(), avail.clone());
+                *app.mqtt_broker.lock().unwrap() = Some(broker);
+                let (app, link) = (app.clone(), link.clone());
+                let (prefix, node, base) = (prefix.clone(), node.clone(), base.clone());
                 tokio::spawn(async move {
-                    publish_discovery(&app, &client, &prefix, &node, &base).await;
-                    let _ = client.subscribe(format!("{base}/cmd/#"), QoS::AtLeastOnce).await;
-                    let _ = client.publish(&avail, QoS::AtLeastOnce, true, "online").await;
-                    let _ = client.publish(format!("{base}/state"), QoS::AtMostOnce, true, state_json(&app)).await;
+                    publish_discovery(&app, &link, &prefix, &node, &base).await;
+                    link.subscribe(format!("{base}/cmd/#"), QoS::AtLeastOnce).await;
+                    link.publish(format!("{base}/state"), QoS::AtMostOnce, true, state_json(&app)).await;
                 });
             }
-            Ok(Event::Incoming(Packet::Publish(p))) => {
-                let payload = String::from_utf8_lossy(&p.payload).trim().to_string();
-                let cmd = p.topic.strip_prefix(&format!("{base}/cmd/")).unwrap_or("");
-                if let Some(id) = cmd.strip_prefix("output_volume/") {
-                    let device =
-                        app.cfg().audio.outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
-                    if let (Some(device), Ok(v)) = (device, payload.parse::<f32>()) {
-                        if v.is_finite() {
-                            app.set_output_volume(&device, v.clamp(0.0, 100.0).round() as u8);
-                        }
-                    }
-                    continue;
-                }
-                if let Some(id) = cmd.strip_prefix("group_volume/") {
-                    if let Ok(v) = payload.parse::<f32>() {
-                        if v.is_finite() {
-                            app.set_player_volume(id, v.clamp(0.0, 100.0).round() as u8, false);
-                        }
-                    }
-                    continue;
-                }
-                if let Some(id) = cmd.strip_prefix("output/") {
-                    let device =
-                        app.cfg().audio.outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
-                    if let Some(device) = device {
-                        app.enable_output(&device, payload.eq_ignore_ascii_case("ON"));
-                    }
-                    continue;
-                }
-                match cmd {
-                    // "pair" and "pair_cancel": Home Assistant and scripts.
-                    "pairing" | "pair" | "pair_cancel" => {
-                        let open = if cmd == "pairing" { payload.eq_ignore_ascii_case("ON") } else { cmd == "pair" };
-                        app.bluetooth.send(if open { Command::OpenPairing } else { Command::ClosePairing });
-                    }
-                    "volume" => {
-                        if let Ok(v) = payload.parse::<f32>() {
-                            if v.is_finite() {
-                                app.set_volume(v.clamp(0.0, 100.0).round() as u8, false);
-                            }
-                        }
-                    }
-                    "media" => {
-                        if ["play", "pause", "next", "previous"].contains(&payload.as_str()) {
-                            app.bluetooth.send(Command::Media(payload));
-                        }
-                    }
-                    "disconnect" => {
-                        if let Some(a) = app.bluetooth.active() {
-                            app.bluetooth.send(Command::Disconnect(a));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
+            Note::Lost(problem) => {
                 *app.mqtt_broker.lock().unwrap() = None;
-                log::debug!("mqtt: {e}");
-                let (problem, retry) = crate::mqtt::connection::failure(&e, &mqtt);
                 app.set_problem(problem);
-                tokio::time::sleep(retry).await;
+            }
+            Note::Message { topic, payload, .. } => {
+                let payload = String::from_utf8_lossy(&payload).trim().to_string();
+                if let Some(cmd) = topic.strip_prefix(&format!("{base}/cmd/")) {
+                    on_command(&app, cmd, payload);
+                }
             }
         }
+    }
+}
+
+/// A command from Home Assistant or a script: `<base>/cmd/<cmd>`.
+fn on_command(app: &App, cmd: &str, payload: String) {
+    if let Some(id) = cmd.strip_prefix("output_volume/") {
+        let device = app.cfg().audio.outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
+        if let (Some(device), Ok(v)) = (device, payload.parse::<f32>()) {
+            if v.is_finite() {
+                app.set_output_volume(&device, v.clamp(0.0, 100.0).round() as u8);
+            }
+        }
+        return;
+    }
+    if let Some(id) = cmd.strip_prefix("group_volume/") {
+        if let Ok(v) = payload.parse::<f32>() {
+            if v.is_finite() {
+                app.set_player_volume(id, v.clamp(0.0, 100.0).round() as u8, false);
+            }
+        }
+        return;
+    }
+    if let Some(id) = cmd.strip_prefix("output/") {
+        let device = app.cfg().audio.outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
+        if let Some(device) = device {
+            app.enable_output(&device, payload.eq_ignore_ascii_case("ON"));
+        }
+        return;
+    }
+    match cmd {
+        // "pair" and "pair_cancel": Home Assistant and scripts.
+        "pairing" | "pair" | "pair_cancel" => {
+            let open = if cmd == "pairing" { payload.eq_ignore_ascii_case("ON") } else { cmd == "pair" };
+            app.bluetooth.send(if open { Command::OpenPairing } else { Command::ClosePairing });
+        }
+        "volume" => {
+            if let Ok(v) = payload.parse::<f32>() {
+                if v.is_finite() {
+                    app.set_volume(v.clamp(0.0, 100.0).round() as u8, false);
+                }
+            }
+        }
+        "media" => {
+            if ["play", "pause", "next", "previous"].contains(&payload.as_str()) {
+                app.bluetooth.send(Command::Media(payload));
+            }
+        }
+        "disconnect" => {
+            if let Some(a) = app.bluetooth.active() {
+                app.bluetooth.send(Command::Disconnect(a));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -215,7 +212,7 @@ const REMOVED: [(&str, &str); 19] = [
     ("number", "setting_latency_ms"),
 ];
 
-async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: &str, base: &str) {
+async fn publish_discovery(app: &App, client: &Link, prefix: &str, node: &str, base: &str) {
     let name = app.cfg().name.clone();
     let device = json!({
         "identifiers": [node],
@@ -295,7 +292,7 @@ async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: 
 
     for (component, id) in REMOVED {
         let topic = format!("{prefix}/{component}/{node}/{id}/config");
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
+        client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
 
     // One switch per output: play here on/off.
@@ -334,20 +331,20 @@ async fn publish_discovery(app: &App, client: &AsyncClient, prefix: &str, node: 
     numbers.extend(group_volume_entities(app, &common, base, &state));
     for id in gone_groups(app) {
         let topic = format!("{prefix}/number/{node}/group_volume_{id}/config");
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
+        client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
     for (id, payload) in numbers {
         let topic = format!("{prefix}/number/{node}/{id}/config");
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
+        client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
     }
 
     for (component, id, payload) in entities {
         let topic = format!("{prefix}/{component}/{node}/{id}/config");
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
+        client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
     }
     for (id, payload) in switches {
         let topic = format!("{prefix}/switch/{node}/{id}/config");
-        let _ = client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
+        client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
     }
 }
 

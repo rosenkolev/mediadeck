@@ -81,7 +81,11 @@ fn main() {
         tokio::spawn(infrastructure::bluez::run(parts, bt_rx));
         let audio = app.clone();
         tokio::spawn(on_change(bluetooth.watch(), move || audio.notify()));
-        tokio::spawn(mqtt::audio::run(app.clone()));
+        // One MQTT connection for the sound and every HDMI port; its last will marks the board offline.
+        let hub =
+            mqtt::hub::Hub::new(&audio::tv_link::node(&app), &format!("{}/availability", mqtt::audio::base(&app)));
+        tokio::spawn(hub.clone().run(app.cfg().mqtt.clone()));
+        tokio::spawn(mqtt::audio::run(app.clone(), hub.clone()));
         tokio::spawn(audio::tv_link::run(app.clone()));
         tokio::spawn(checks::run(app.clone()));
         if settings.get().dlna.enabled {
@@ -93,6 +97,7 @@ fn main() {
             .map(|(a, dir)| cec::gateway::App::new(a.number, a.path, a.key, dir, settings.clone()))
             .collect();
         for gw in &gateways {
+            let _ = gw.hub.set(hub.clone());
             if let privilege::Privilege::Root { reason } = &privilege {
                 gw.set_problem(cec::gateway::Problem::new(
                     "root",

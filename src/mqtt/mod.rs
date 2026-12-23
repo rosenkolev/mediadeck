@@ -2,4 +2,5 @@
 pub mod audio;
 pub mod cec;
 pub mod connection;
+pub mod hub;
 pub mod peerlink;

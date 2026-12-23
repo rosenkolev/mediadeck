@@ -51,8 +51,10 @@ pub struct App {
     save_requested: Notify,
     /// One writer of the data files at a time (the saver task and the stop).
     flushing: Mutex<()>,
-    /// Publishes to MQTT from outside the MQTT task.
-    pub mqtt: Mutex<Option<rumqttc::AsyncClient>>,
+    /// Publishes to MQTT from outside the MQTT task, while the port runs.
+    pub mqtt: Mutex<Option<crate::mqtt::hub::Link>>,
+    /// The board's one MQTT connection, set once at start.
+    pub hub: std::sync::OnceLock<crate::mqtt::hub::Hub>,
     /// The broker ("host:port") while connected.
     pub mqtt_broker: Mutex<Option<String>>,
     /// The port's tasks (CEC, sessions, MQTT and theirs): stopped when it is disabled.
@@ -95,6 +97,7 @@ impl App {
             save_requested: Notify::new(),
             flushing: Mutex::new(()),
             mqtt: Mutex::new(None),
+            hub: std::sync::OnceLock::new(),
             mqtt_broker: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
             started: std::sync::atomic::AtomicBool::new(false),
@@ -157,7 +160,7 @@ impl App {
         self.peers.lock().unwrap().clear();
         self.sessions.lock().unwrap().clear_restoring();
         crate::cec::bus::close(self);
-        *self.mqtt.lock().unwrap() = None;
+        crate::mqtt::cec::leave(self);
         *self.mqtt_broker.lock().unwrap() = None;
         self.problems.retain(|p| BOARD_PROBLEMS.contains(&p.id.as_str()));
         log::info!("HDMI {}: stopped", self.hdmi + 1);
