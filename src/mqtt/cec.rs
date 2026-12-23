@@ -605,7 +605,14 @@ mod tests {
         let mut settings = crate::domain::settings::Settings::default();
         settings.tv.entry("p".into()).or_default().mqtt_controls = controls;
         let settings = crate::application::settings::in_memory(settings);
-        let app = App::new(0, "/dev/cec0".into(), "p".into(), dir.clone(), settings);
+        let app = App::new(
+            0,
+            "/dev/cec0".into(),
+            "p".into(),
+            dir.clone(),
+            settings,
+            Arc::new(crate::cec::fake_tv::FakeTvs(Vec::new())),
+        );
         let catalog = {
             let mut m = app.model.lock().unwrap();
             m.bind(Found { la: 0, phys: Some(0), osd_name: Some("TV".into()), vendor: None });

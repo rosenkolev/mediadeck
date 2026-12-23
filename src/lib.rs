@@ -26,6 +26,7 @@ mod web;
 
 pub use audio::fake_cards::FakeCards;
 pub use bluetooth::fake_bluez::{FakeBluez, FakePhones};
+pub use cec::fake_tv::FakeTv;
 pub use cec::sys::Found as CecAdapter;
 pub use domain::settings::Overrides;
 pub use privilege::Privilege;
@@ -37,7 +38,7 @@ pub struct Start {
     pub data_dir: PathBuf,
     pub overrides: Overrides,
     pub privilege: Privilege,
-    pub cec_adapters: Vec<CecAdapter>,
+    pub cec: Cec,
     pub bluez: Bluez,
     pub sound: Sound,
 }
@@ -48,6 +49,14 @@ pub enum Sound {
     Alsa,
     /// Fake cards, for tests.
     Fake(FakeCards),
+}
+
+/// The HDMI-CEC adapters, one per HDMI port.
+pub enum Cec {
+    /// The kernel's `/dev/cecN`, as found at start.
+    Kernel(Vec<CecAdapter>),
+    /// Fake ports, each with a TV, for tests.
+    Fake(Vec<FakeTv>),
 }
 
 /// The Bluetooth stack MediaDeck talks to.
@@ -68,12 +77,13 @@ pub fn board(data_dir: PathBuf) -> Start {
     let peeked = infrastructure::settings_file::SettingsFile::new(&data_dir).peek();
     let web_port = overrides.web_port.or(peeked.map(|s| s.web.port)).unwrap_or(8780);
     let privilege = privilege::drop_root(&data_dir, web_port, &paths);
-    Start { data_dir, overrides, privilege, cec_adapters, bluez: Bluez::System, sound: Sound::Alsa }
+    Start { data_dir, overrides, privilege, cec: Cec::Kernel(cec_adapters), bluez: Bluez::System, sound: Sound::Alsa }
 }
 
 /// Run until `stop` completes, then save and stop. Needs a tokio runtime with time and I/O.
 pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
-    let Start { data_dir, overrides, privilege, cec_adapters: adapters, bluez, sound } = start;
+    let Start { data_dir, overrides, privilege, cec, bluez, sound } = start;
+    let (adapters, cec_devices) = cec_ports(cec);
     // Each part keeps its own data folder.
     let (audio_dir, cec_dir) = (data_dir.join("audio"), data_dir.join("cec"));
     for dir in [&audio_dir, &cec_dir] {
@@ -132,7 +142,7 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
 
     let gateways: Vec<_> = ports
         .into_iter()
-        .map(|(a, dir)| cec::gateway::App::new(a.number, a.path, a.key, dir, settings.clone()))
+        .map(|(a, dir)| cec::gateway::App::new(a.number, a.path, a.key, dir, settings.clone(), cec_devices.clone()))
         .collect();
     for gw in &gateways {
         let _ = gw.hub.set(hub.clone());
@@ -197,6 +207,18 @@ async fn on_change(mut changes: tokio::sync::watch::Receiver<u64>, notify: impl 
 }
 
 /// The HDMI-CEC adapters, with unique port keys. None: the CEC part stays off.
+/// The ports, and what opens their adapters.
+fn cec_ports(cec: Cec) -> (Vec<CecAdapter>, std::sync::Arc<dyn cec::device::CecDevices>) {
+    match cec {
+        Cec::Kernel(found) => (found, std::sync::Arc::new(cec::device::Kernel)),
+        Cec::Fake(tvs) => {
+            let port =
+                |n: usize| CecAdapter { number: n as u32, path: format!("/dev/cec{n}"), key: format!("fake-hdmi{n}") };
+            ((0..tvs.len()).map(port).collect(), std::sync::Arc::new(cec::fake_tv::FakeTvs(tvs)))
+        }
+    }
+}
+
 fn cec_adapters(dir: &Path) -> Vec<cec::sys::Found> {
     let mut found = cec::sys::adapters();
     if found.is_empty() {

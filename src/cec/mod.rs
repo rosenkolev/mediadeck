@@ -2,6 +2,8 @@
 pub mod bus;
 pub mod catalog;
 pub mod command;
+pub mod device;
+pub mod fake_tv;
 pub mod gateway;
 pub mod session;
 pub mod sys;

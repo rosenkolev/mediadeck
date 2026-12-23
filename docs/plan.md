@@ -176,6 +176,12 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   `FakeCards` in tests (`audio/fake_cards.rs`). A fake card plays in real time and keeps how
   loud the last 100 ms were, so the tests hear the phone, the volume and a group on two cards. A
   fake card can be held by "another program" to test the busy-card check.
+- **HDMI-CEC adapters behind one seam** (`cec/device.rs`, `CecDevice`): the kernel's `/dev/cecN`
+  on the board, and `FakeTv` in tests (`cec/fake_tv.rs`): a bus with a TV and, if asked, a
+  receiver. Frames are acknowledged or not as on a real bus, and the devices answer and act on
+  power, input, volume and system audio. The whole-app tests turn the TV off and the receiver up
+  from the page, turn the receiver on when a phone connects, and pause the phone with the TV
+  remote.
 - **Audio groups, without the page yet.** The rules are in `domain/players.rs`. Each player has its own
   sound owner, status and open outputs (`audio/players.rs`), and its own DLNA renderer. The main volume
   of older settings files becomes a group of the outputs that were on. Phones, the TV link and the old
@@ -202,7 +208,8 @@ Still open:
 
 - **`audio` and `cec` still share large state structs.** They split into handles with the audio
   groups (phase 1), when the sound part gets its new shape anyway.
-- **Fake CEC adapter** for whole-app tests with a TV and receiver.
+- **Fakes for phone keys (evdev) and the MQTT broker,** the last hardware without one
+  ([ADR 0001](adr/0001-layers-and-module-handles.md)).
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with

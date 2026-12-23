@@ -497,7 +497,14 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let settings = crate::application::settings::in_memory(Default::default());
-        let app = App::new(0, "/dev/cec0".into(), "p".into(), dir, settings);
+        let app = App::new(
+            0,
+            "/dev/cec0".into(),
+            "p".into(),
+            dir,
+            settings,
+            Arc::new(crate::cec::fake_tv::FakeTvs(Vec::new())),
+        );
         app.sessions.lock().unwrap().list.push(Session {
             owner: "speaker".into(),
             name: "main".into(),

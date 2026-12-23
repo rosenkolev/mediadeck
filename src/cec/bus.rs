@@ -5,8 +5,9 @@
 //! request (which needs the reader for its reply) can never wait on itself.
 
 use crate::cec::catalog::{Found, Model, BOARD_AUDIO, PHYS_INVALID};
+use crate::cec::device::CecDevice;
 use crate::cec::gateway::{App, Level, Problem};
-use crate::cec::sys::{self, Adapter, AdapterEvent, Msg};
+use crate::cec::sys::{self, AdapterEvent, Msg};
 use crate::domain::cec::msg::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -55,7 +56,7 @@ struct Waiter {
 
 #[derive(Default)]
 pub struct Bus {
-    adapter: Mutex<Option<Arc<Adapter>>>,
+    adapter: Mutex<Option<Arc<dyn CecDevice>>>,
     /// Serializes transmits; holds the last send time per destination.
     tx_lock: tokio::sync::Mutex<HashMap<u8, Instant>>,
     pending: Mutex<HashMap<u32, oneshot::Sender<u8>>>,
@@ -84,7 +85,7 @@ impl Bus {
         self.own_la.load(Ordering::Relaxed)
     }
 
-    fn adapter(&self) -> Result<Arc<Adapter>, CecError> {
+    fn adapter(&self) -> Result<Arc<dyn CecDevice>, CecError> {
         self.adapter.lock().unwrap().clone().ok_or(CecError::Offline)
     }
 
@@ -224,7 +225,7 @@ pub async fn run(app: Arc<App>) {
                 *app.bus.adapter.lock().unwrap() = Some(adapter.clone());
                 app.bus.rescan.notify_one();
                 app.notify();
-                if let Err(e) = read(&app, &adapter).await {
+                if let Err(e) = read(&app, adapter.as_ref()).await {
                     log::warn!("CEC adapter {device}: {e}");
                 }
                 *app.bus.adapter.lock().unwrap() = None;
@@ -239,10 +240,10 @@ pub async fn run(app: Arc<App>) {
     }
 }
 
-fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<Adapter>> {
+fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<dyn CecDevice>> {
     let cfg = app.cfg();
     let port = app.port();
-    let adapter = Adapter::open(device)?;
+    let adapter = app.devices.open(device)?;
     let caps = adapter.caps()?;
     let mut flags = 0;
     if caps.capabilities & sys::CAP_NEEDS_HPD != 0 {
@@ -279,11 +280,11 @@ fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<Adapter>> {
             app.spawn(monitor(app.clone(), device.to_string()));
         }
     }
-    Ok(Arc::new(adapter))
+    Ok(adapter)
 }
 
 /// Read messages and adapter events until the adapter fails.
-async fn read(app: &Arc<App>, adapter: &Adapter) -> std::io::Result<()> {
+async fn read(app: &Arc<App>, adapter: &dyn CecDevice) -> std::io::Result<()> {
     update_addresses(app, adapter);
     loop {
         tokio::select! {
@@ -410,7 +411,7 @@ fn answers(model: &Model, m: &Msg) -> Vec<(u8, u8, Vec<u8>)> {
 /// Physical and logical addresses changed (TV on or off, claim finished). Some adapters see
 /// the hot-plug signal flap every few seconds: that rescans at most once a minute, logs at
 /// debug level after the first time, and reports a problem only when it lasts.
-fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
+fn update_addresses(app: &Arc<App>, adapter: &dyn CecDevice) {
     let phys = adapter.phys().unwrap_or(PHYS_INVALID);
     let log_addrs = adapter.log_addrs().ok();
     let las = log_addrs.as_ref().map(|l| l.claimed()).unwrap_or_default();
@@ -641,7 +642,7 @@ fn has_set_audio_volume_level(params: &[u8]) -> bool {
 async fn monitor(app: Arc<App>, device: String) {
     // Started again with the adapter after this ends.
     let _restart = OnDrop(|| app.bus.monitor_started.store(false, Ordering::Relaxed));
-    let adapter = match Adapter::open(&device).and_then(|a| a.set_mode(sys::MODE_MONITOR_ALL).map(|_| a)) {
+    let adapter = match app.devices.open(&device).and_then(|a| a.set_mode(sys::MODE_MONITOR_ALL).map(|_| a)) {
         Ok(a) => a,
         Err(e) => {
             log::warn!("monitor mode on {device}: {e} (needs CAP_NET_ADMIN)");

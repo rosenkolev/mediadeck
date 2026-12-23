@@ -1,7 +1,7 @@
 //! MediaDeck as a whole: the real program, in this process, used through its web page API.
-//! Phones and sound cards are fake (`FakePhones`, `FakeCards`); HDMI-CEC is missing.
+//! Phones, sound cards and TVs are fake (`FakePhones`, `FakeCards`, `FakeTv`).
 
-use mediadeck::{Bluez, FakeBluez, FakeCards, FakePhones, Overrides, Privilege, Sound, Start};
+use mediadeck::{Bluez, Cec, FakeBluez, FakeCards, FakePhones, FakeTv, Overrides, Privilege, Sound, Start};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,8 @@ const GALAXY: &str = "5C:CB:99:44:55:66";
 const DEFAULT_CARD: &str = "default";
 const JACK: &str = "plughw:CARD=Jack,DEV=0";
 const USB: &str = "plughw:CARD=USB,DEV=0";
+/// The pause key of a TV remote (HDMI-CEC user control code).
+const REMOTE_PAUSE: u8 = 0x46;
 /// A tone that plays is at least this loud on a card (RMS, 0..1).
 const AUDIBLE: f64 = 0.01;
 const NO_CONTENT: u16 = 204;
@@ -39,10 +41,23 @@ impl Deck {
         let data = std::env::temp_dir().join(format!("mediadeck-it-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        Deck::start_in(data, overrides, bluetooth)
+        Deck::start_in(data, overrides, bluetooth, Vec::new())
     }
 
-    fn start_in(data: PathBuf, overrides: Overrides, (phones, bluez): (FakePhones, FakeBluez)) -> Deck {
+    /// With a TV on HDMI 1 (/tv/cec0).
+    fn start_with_tv(name: &str, tv: &FakeTv) -> Deck {
+        let data = std::env::temp_dir().join(format!("mediadeck-it-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        Deck::start_in(data, Overrides::default(), FakePhones::new(), vec![tv.clone()])
+    }
+
+    fn start_in(
+        data: PathBuf,
+        overrides: Overrides,
+        (phones, bluez): (FakePhones, FakeBluez),
+        tvs: Vec<FakeTv>,
+    ) -> Deck {
         let port = free_port();
         let overrides = Overrides { web_port: Some(port), mqtt_enabled: Some(false), ..overrides };
         let cards = FakeCards::new(&[(DEFAULT_CARD, "System default"), (JACK, "Jack"), (USB, "USB")]);
@@ -50,7 +65,7 @@ impl Deck {
             data_dir: data.clone(),
             overrides,
             privilege: Privilege::Started { uid: TEST_UID },
-            cec_adapters: Vec::new(),
+            cec: Cec::Fake(tvs),
             bluez: Bluez::Fake(bluez),
             sound: Sound::Fake(cards.clone()),
         };
@@ -111,6 +126,32 @@ impl Deck {
             assert!(started.elapsed() < SETTLE_TIMEOUT, "{what}");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// A command to a device on HDMI 1, as the page sends it.
+    fn tv_command(&self, target: serde_json::Value) {
+        let cmd = serde_json::json!({ "id": "test", "from": "web", "action": "apply", "targets": [target] });
+        assert_eq!(self.send_json("POST", "/tv/cec0/api/cmd", cmd).0, 200);
+    }
+
+    /// Wait until the port on HDMI 1 has found this device.
+    fn tv_device(&self, id: &str) -> serde_json::Value {
+        let started = Instant::now();
+        loop {
+            let state = self.json("/tv/cec0/api/state");
+            if state["devices"].as_array().is_some_and(|d| d.iter().any(|x| x["id"] == id)) {
+                return state;
+            }
+            assert!(started.elapsed() < SETTLE_TIMEOUT, "device {id} not found: {state}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Turn on "Turn on and switch to this board" for HDMI 1, as the page does.
+    fn link_tv(&self) {
+        let node = self.json("/tv/cec0/api/state")["info"]["node"].clone();
+        let links = serde_json::json!([{ "gateway": node, "auto": true }]);
+        assert_eq!(self.send_json("PUT", "/api/links", links).0, NO_CONTENT);
     }
 
     /// Turn on these cards as outputs.
@@ -232,7 +273,7 @@ fn settings_are_saved_and_survive_a_restart() {
     assert_eq!(saved["audio"]["latency_ms"], 300);
     assert_eq!(saved["mqtt"]["password"], "", "values from the environment are never saved");
 
-    let again = Deck::start_in(data, Overrides::default(), FakePhones::new());
+    let again = Deck::start_in(data, Overrides::default(), FakePhones::new(), Vec::new());
     assert_eq!(again.json("/api/config")["latency_ms"], 300);
     assert_eq!(again.json("/api/config")["keep_hdmi_on"], true);
 }
@@ -403,4 +444,60 @@ fn a_card_another_program_holds_is_reported() {
     deck.state_when("the problem goes", |s| {
         !s["problems"].as_array().is_some_and(|l| l.iter().any(|p| p["id"] == format!("output:{JACK}")))
     });
+}
+
+/// Wait for something the fake TV shows.
+fn tv_when(what: &str, ready: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < SETTLE_TIMEOUT, "{what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_page_turns_the_tv_off() {
+    let tv = FakeTv::new();
+    let deck = Deck::start_with_tv("tv-off", &tv);
+    deck.tv_device("tv");
+    tv_when("the page shows the TV on", || deck.json("/tv/cec0/api/state")["state"]["devices"]["tv"]["power"] == "on");
+    let ports = deck.json("/tv/api/ports");
+    assert_eq!(ports["ports"][0]["tv"], "Living room TV", "the port is named after its TV");
+    deck.tv_command(serde_json::json!({ "device": "tv", "power": "standby" }));
+    tv_when("the TV turns off", || !tv.tv_on());
+}
+
+#[test]
+fn the_page_turns_the_receiver_up() {
+    let tv = FakeTv::with_receiver();
+    let deck = Deck::start_with_tv("receiver-volume", &tv);
+    deck.tv_device("audio");
+    let before = tv.receiver_volume().unwrap();
+    deck.tv_command(serde_json::json!({ "device": "audio", "volume": "up" }));
+    tv_when("the receiver is louder", || tv.receiver_volume() > Some(before));
+}
+
+#[test]
+fn the_receiver_turns_on_when_a_phone_connects() {
+    let tv = FakeTv::with_receiver();
+    let deck = Deck::start_with_tv("receiver-on", &tv);
+    deck.tv_device("audio");
+    deck.link_tv();
+    assert!(!tv.receiver_on());
+    deck.pair(PIXEL, "Pixel 9");
+    tv_when("the receiver turns on", || tv.receiver_on());
+}
+
+#[test]
+fn the_tv_remote_pauses_the_phone() {
+    let tv = FakeTv::new();
+    let deck = Deck::start_with_tv("tv-remote", &tv);
+    deck.tv_device("tv");
+    deck.link_tv();
+    deck.pair(PIXEL, "Pixel 9");
+    deck.phones.play(PIXEL);
+    deck.state_when("the phone plays", |s| s["playback"] == "playing");
+    tv.press(REMOTE_PAUSE);
+    deck.state_when("the phone is paused", |s| s["source"] == "idle");
+    assert!(deck.phones.asked().contains(&format!("{PIXEL} pause")), "{:?}", deck.phones.asked());
 }

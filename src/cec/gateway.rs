@@ -31,6 +31,8 @@ pub struct App {
     pub hdmi: u32,
     /// The CEC adapter, e.g. /dev/cec0.
     pub device: String,
+    /// Opens the adapter: the kernel's, or a fake in tests.
+    pub devices: Arc<dyn crate::cec::device::CecDevices>,
     pub data_dir: PathBuf,
     pub node: String,
     pub base: String,
@@ -67,7 +69,14 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(hdmi: u32, device: String, key: String, data_dir: PathBuf, settings: Arc<SettingsService>) -> Arc<App> {
+    pub fn new(
+        hdmi: u32,
+        device: String,
+        key: String,
+        data_dir: PathBuf,
+        settings: Arc<SettingsService>,
+        devices: Arc<dyn crate::cec::device::CecDevices>,
+    ) -> Arc<App> {
         let fixed_id = std::env::var("GATEWAY_ID").ok().filter(|s| s.chars().count() >= 8 && hdmi == 0);
         let uid = fixed_id.unwrap_or_else(|| load_uid(&data_dir));
         let short: String = uid.chars().take(8).collect();
@@ -105,6 +114,7 @@ impl App {
             published: Mutex::default(),
             hdmi,
             device,
+            devices,
             data_dir,
         })
     }
