@@ -17,9 +17,12 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// What the link remembers between events.
-#[derive(Default)]
-pub struct LinkState {
+/// What the TV link keeps: the HDMI ports, their links and rules, and what it remembers
+/// between events.
+pub struct TvLink {
+    /// The HDMI ports with TV control, once they are found.
+    tv: std::sync::OnceLock<Arc<dyn TvPorts>>,
+    links: Mutex<Vec<Link>>,
     /// Playback changes by player: a delayed command fires only if its player's playback did
     /// not change meanwhile.
     playback_changes: Mutex<BTreeMap<String, u64>>,
@@ -33,7 +36,7 @@ const VOLUME_STEP: u8 = 5;
 const MAX_VOLUME: u8 = 100;
 
 fn playback_changes(app: &App, player: &str) -> u64 {
-    app.link_state.playback_changes.lock().unwrap().get(player).copied().unwrap_or_default()
+    app.link.playback_changes.lock().unwrap().get(player).copied().unwrap_or_default()
 }
 
 /// A running port now, and the player it belongs to: the one with an output on that HDMI
@@ -84,8 +87,26 @@ pub struct Link {
 
 const LINKS_FILE: &str = "links.json";
 
+impl TvLink {
+    /// With the links saved in the data folder.
+    pub fn load(data_dir: &std::path::Path) -> TvLink {
+        TvLink {
+            tv: std::sync::OnceLock::new(),
+            links: Mutex::new(load_links(data_dir)),
+            playback_changes: Mutex::default(),
+            volume_before_mute: Mutex::default(),
+            last_errors: Mutex::default(),
+        }
+    }
+
+    /// The HDMI ports with TV control, once they are found at start.
+    pub fn connect(&self, ports: Arc<dyn TvPorts>) {
+        let _ = self.tv.set(ports);
+    }
+}
+
 /// The links saved in the data folder; entries that do not parse are dropped.
-pub fn load_links(data_dir: &std::path::Path) -> Vec<Link> {
+fn load_links(data_dir: &std::path::Path) -> Vec<Link> {
     #[derive(Default, Deserialize)]
     struct File(#[serde(deserialize_with = "lenient")] Vec<Link>);
     crate::infrastructure::files::load::<File>(&data_dir.join(LINKS_FILE)).ok().flatten().unwrap_or_default().0
@@ -93,12 +114,13 @@ pub fn load_links(data_dir: &std::path::Path) -> Vec<Link> {
 
 /// Replace the links and save them. Blocking file I/O.
 pub fn save_links(app: &App, links: Vec<Link>) -> bool {
-    *app.links.lock().unwrap() = links.clone();
+    *app.link.links.lock().unwrap() = links.clone();
     crate::infrastructure::files::save(&app.data_dir.join(LINKS_FILE), &links)
 }
 
-fn links(app: &App) -> Vec<Link> {
-    app.links.lock().unwrap().clone()
+/// The links and their rules now.
+pub fn links(app: &App) -> Vec<Link> {
+    app.link.links.lock().unwrap().clone()
 }
 
 /// The session the automatic rules open and close.
@@ -230,8 +252,8 @@ pub trait TvPorts: Send + Sync {
 
 /// The ports, with the last error of each.
 pub fn gateways(app: &App) -> Vec<Gateway> {
-    let Some(tv) = app.tv.get() else { return Vec::new() };
-    let errors = app.link_state.last_errors.lock().unwrap();
+    let Some(tv) = app.link.tv.get() else { return Vec::new() };
+    let errors = app.link.last_errors.lock().unwrap();
     tv.ports().into_iter().map(|g| Gateway { last_error: errors.get(&g.info.node).cloned(), ..g }).collect()
 }
 
@@ -315,11 +337,11 @@ fn volume_key(app: &App, player: &str, key: &str) {
         "volume_down" => set(v.saturating_sub(VOLUME_STEP)),
         // Mute toggles: the next press brings the old level back.
         "mute" => {
-            let before = app.link_state.volume_before_mute.lock().unwrap().remove(player);
+            let before = app.link.volume_before_mute.lock().unwrap().remove(player);
             match before {
                 Some(before) => set(before),
                 None if v > 0 => {
-                    app.link_state.volume_before_mute.lock().unwrap().insert(player.to_string(), v);
+                    app.link.volume_before_mute.lock().unwrap().insert(player.to_string(), v);
                     set(0);
                 }
                 None => {}
@@ -331,7 +353,7 @@ fn volume_key(app: &App, player: &str, key: &str) {
 
 /// TV keys from the ports.
 pub async fn listen(app: Arc<App>) {
-    let Some(tv) = app.tv.get().cloned() else { return };
+    let Some(tv) = app.link.tv.get().cloned() else { return };
     let mut events = tv.events();
     show_volumes(&app); // the ports' virtual audio systems start at a default
     while let Some((node, event)) = events.recv().await {
@@ -362,7 +384,7 @@ pub async fn run(app: Arc<App>) {
                 last_source = source;
             }
             if now != before {
-                *app.link_state.playback_changes.lock().unwrap().entry(id.clone()).or_default() += 1;
+                *app.link.playback_changes.lock().unwrap().entry(id.clone()).or_default() += 1;
                 if now == "playing" {
                     fire(&app, &ports, &id, "playing", Some(source));
                 } else if before == "playing" {
@@ -461,7 +483,7 @@ fn id() -> String {
 /// Run a command on a port; with `delay` (seconds, player) only if that player's playback did
 /// not change meanwhile (pause, play, pause again restarts the wait).
 fn send(app: &Arc<App>, gateway: &str, cmd: Command, delay: Option<(u64, &str)>) {
-    let Some(tv) = app.tv.get().cloned() else { return };
+    let Some(tv) = app.link.tv.get().cloned() else { return };
     let delay = delay.map(|(secs, player)| (secs, player.to_string(), playback_changes(app, player)));
     let (gateway, app) = (gateway.to_string(), app.clone());
     tokio::spawn(async move {
@@ -490,7 +512,7 @@ fn record(app: &App, gateway: &str, reply: &Reply) {
         .filter(|f| !f.ok)
         .map(|f| format!("{} {}: {}", f.device, f.field, f.message.clone().unwrap_or_default()))
         .collect();
-    let mut errors = app.link_state.last_errors.lock().unwrap();
+    let mut errors = app.link.last_errors.lock().unwrap();
     if failed.is_empty() {
         errors.remove(gateway);
     } else {
@@ -546,9 +568,9 @@ mod tests {
         let privilege = crate::privilege::Privilege::Started { uid: 1000 };
         let cards = Arc::new(crate::audio::fake_cards::FakeCards::new(&[]));
         let app = App::new(dir, settings, bluetooth, privilege, cards);
-        *app.links.lock().unwrap() = vec![link];
+        *app.link.links.lock().unwrap() = vec![link];
         let ports = Arc::new(FakePorts { devices, commands: Mutex::default() });
-        let _ = app.tv.set(ports.clone());
+        let _ = app.link.tv.set(ports.clone());
         (app, ports)
     }
 

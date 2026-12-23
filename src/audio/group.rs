@@ -94,7 +94,7 @@ impl OutputGroup {
         latency_ms: u32,
         source_stop: &Arc<AtomicBool>,
     ) -> OutputGroup {
-        let gen = app.outputs_gen.load(Ordering::Relaxed);
+        let gen = app.players.generation();
         if let Some(g) = player.take_parked(rate, channels, gen, latency_ms) {
             if g.adopt(source_stop) {
                 return g;
@@ -628,7 +628,7 @@ fn writer(
         }
         match o.write(&out32) {
             Ok(true) => {
-                app.stats.underruns.fetch_add(1, Ordering::Relaxed);
+                app.players.stats().underruns.fetch_add(1, Ordering::Relaxed);
             }
             Ok(false) => {}
             Err(e) => {

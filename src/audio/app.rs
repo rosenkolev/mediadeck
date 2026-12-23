@@ -8,7 +8,7 @@ use crate::domain::problems::Problem;
 use crate::domain::settings::{Output, Settings};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
@@ -37,13 +37,6 @@ pub struct NetworkPlayback {
 pub use crate::audio::players::PlayerStatus;
 pub use crate::domain::playback::{Source, Track};
 
-#[derive(Default, Serialize)]
-pub struct Stats {
-    pub packets: AtomicU64,
-    pub decode_errors: AtomicU64,
-    pub underruns: AtomicU64,
-}
-
 pub struct App {
     pub(in crate::audio) data_dir: PathBuf,
     /// Stable id of this installation (MQTT node id, DLNA UDN).
@@ -51,27 +44,18 @@ pub struct App {
     pub(in crate::audio) settings: Arc<SettingsService>,
     /// What the phone plays, from AVRCP.
     pub(in crate::audio) track: Mutex<Track>,
-    pub(in crate::audio) stats: Stats,
     pub(in crate::audio) bluetooth: Arc<Bluetooth>,
     pub(in crate::audio) changed: watch::Sender<u64>,
     /// Each group, and each output in no group, plays on its own.
     pub(in crate::audio) players: Players,
-    /// Bumped when the outputs or groups change; running streams reopen their outputs.
-    pub(in crate::audio) outputs_gen: AtomicU64,
-    /// Unix seconds since every player went idle (0 = something plays).
-    idle_since: AtomicU64,
     /// User the app runs as (see `privilege`).
     pub(in crate::audio) privilege: crate::privilege::Privilege,
     /// Setup problems, most severe first (see `checks`).
     problems: Problems,
     /// Run the setup checks now.
     pub(in crate::audio) check_now: tokio::sync::Notify,
-    /// The HDMI ports with TV control, once they are found.
-    pub(in crate::audio) tv: std::sync::OnceLock<Arc<dyn crate::audio::tv_link::TvPorts>>,
-    /// Linked HDMI ports and their rules (see `tv_link`).
-    pub(in crate::audio) links: Mutex<Vec<crate::audio::tv_link::Link>>,
-    /// What the TV link remembers between events.
-    pub(in crate::audio) link_state: crate::audio::tv_link::LinkState,
+    /// The HDMI ports with TV control and their links (see `tv_link`).
+    pub(in crate::audio) link: crate::audio::tv_link::TvLink,
     /// The HDMI ports and EDIDs the outputs learned (`hdmi.json`), once read.
     pub(in crate::audio) hdmi_learned: Mutex<Option<std::collections::HashMap<String, crate::audio::hdmi::Learned>>>,
     /// The broker ("host:port") while connected.
@@ -90,25 +74,20 @@ impl App {
     ) -> Arc<App> {
         let (changed, _) = watch::channel(0);
         let uid = load_uid(&data_dir);
-        let links = Mutex::new(crate::audio::tv_link::load_links(&data_dir));
+        let link = crate::audio::tv_link::TvLink::load(&data_dir);
         Arc::new(App {
             data_dir,
             cards,
             uid,
             settings,
             track: Mutex::new(Track::default()),
-            stats: Stats::default(),
             bluetooth,
             changed,
-            players: Players::default(),
-            outputs_gen: AtomicU64::new(0),
-            idle_since: AtomicU64::new(now()),
+            players: Players::new(now()),
             privilege,
             problems: Problems::default(),
             check_now: tokio::sync::Notify::new(),
-            tv: std::sync::OnceLock::new(),
-            links,
-            link_state: Default::default(),
+            link,
             hdmi_learned: Mutex::new(None),
             mqtt_broker: Mutex::new(None),
         })
@@ -222,7 +201,7 @@ impl App {
 
     /// Changes when the outputs or groups change.
     pub fn outputs_generation(&self) -> u64 {
-        self.outputs_gen.load(Ordering::Relaxed)
+        self.players.generation()
     }
 
     /// What the phone plays.
@@ -232,12 +211,12 @@ impl App {
 
     /// The HDMI ports with TV control and their rules.
     pub fn links(&self) -> Vec<crate::audio::tv_link::Link> {
-        self.links.lock().unwrap().clone()
+        crate::audio::tv_link::links(self)
     }
 
     /// The HDMI ports with TV control, once they are found at start.
     pub fn connect_tv(&self, ports: Arc<dyn crate::audio::tv_link::TvPorts>) {
-        let _ = self.tv.set(ports);
+        self.link.connect(ports);
     }
 
     pub fn cfg(&self) -> Arc<Settings> {
@@ -309,7 +288,7 @@ impl App {
     /// Call when a source starts playing. After a long silence, volumes go back to their
     /// defaults (if enabled), so a loud evening does not carry over.
     pub fn playback_starting(&self) {
-        let idle_since = self.idle_since.swap(0, Ordering::Relaxed);
+        let idle_since = self.players.playback_starting();
         if restores_default_volumes(idle_since, now(), self.cfg().audio.restore_default_volumes) {
             log::info!("playback after a long pause: restoring default volumes");
             self.restore_default_volumes();
@@ -318,9 +297,7 @@ impl App {
 
     /// Call when a player becomes idle.
     pub fn playback_stopped(&self) {
-        if !self.players.busy() {
-            self.idle_since.store(now(), Ordering::Relaxed);
-        }
+        self.players.playback_stopped(now());
     }
 
     /// Replace the output list; playing streams switch within a moment.
@@ -387,11 +364,7 @@ impl App {
     /// Outputs moved between players: streams reopen on their player's outputs, and cards
     /// kept open by another player are freed.
     fn players_changed(&self) {
-        self.outputs_gen.fetch_add(1, Ordering::Relaxed);
-        self.players.evict_parked();
-        for p in players::players(&self.cfg().audio) {
-            self.players.get(&p.id).status.lock().unwrap().outputs.clear();
-        }
+        self.players.outputs_moved();
         self.notify();
     }
 
@@ -419,9 +392,9 @@ impl App {
             "mqtt": { "enabled": cfg.mqtt.enabled, "broker": self.mqtt_broker.lock().unwrap().clone() },
             "password": !cfg.web.password.is_empty(),
             "stats": {
-                "packets": self.stats.packets.load(Ordering::Relaxed),
-                "decode_errors": self.stats.decode_errors.load(Ordering::Relaxed),
-                "underruns": self.stats.underruns.load(Ordering::Relaxed),
+                "packets": self.players.stats().packets.load(Ordering::Relaxed),
+                "decode_errors": self.players.stats().decode_errors.load(Ordering::Relaxed),
+                "underruns": self.players.stats().underruns.load(Ordering::Relaxed),
             },
         })
     }

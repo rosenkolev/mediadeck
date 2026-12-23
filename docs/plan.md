@@ -194,6 +194,11 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   `rename_device`, `forget_device`, `key_targets`, `peers`, ...). What only the MQTT side
   needs (the port's link, the broker, what was published) is `mqtt::cec::PortMqtt`, private to
   `mqtt`.
+- **State with the part that uses it.** `Players` keeps what all players share: when outputs
+  moved, since when nothing plays, and the stream counters. `tv_link::TvLink` keeps the HDMI
+  ports, their links and what the link remembers. The sound's `App` holds one field for each.
+  The CEC device model (`catalog::Model`) stays as it is: it is already a module with its own
+  methods and tests behind one lock, and a wrapper would only pass calls through.
 - **A test MQTT broker** (`tests/support/broker.rs`): MQTT 3.1.1 over TCP, with last wills and
   retained messages, so the real MQTT code runs in the tests unchanged. The tests check one
   connection for the board, that TV entities go offline with the board's last will, and a volume
@@ -223,8 +228,6 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 
 Still open:
 
-- **The deeper splits:** players and outputs out of the sound's `App`, and the CEC model behind
-  a handle of its own inside `cec`.
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with

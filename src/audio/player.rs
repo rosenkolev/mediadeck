@@ -133,9 +133,9 @@ pub fn run_bt_stream(
             preempted = false;
             break;
         }
-        app.stats.packets.fetch_add(1, Ordering::Relaxed);
+        app.players.stats().packets.fetch_add(1, Ordering::Relaxed);
         let Some(payload) = rtp_payload(&packet[..n as usize]) else {
-            app.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+            app.players.stats().decode_errors.fetch_add(1, Ordering::Relaxed);
             continue;
         };
         // A2DP SBC media payload header: F|S|L|RFA|frames(4)
@@ -151,7 +151,7 @@ pub fn run_bt_stream(
                     data = &data[used..];
                 }
                 None => {
-                    app.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    app.players.stats().decode_errors.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
             }
@@ -160,7 +160,7 @@ pub fn run_bt_stream(
             continue;
         }
         let (rate, ch) = (dec.sample_rate(), dec.channels());
-        let gen = app.outputs_gen.load(Ordering::Relaxed);
+        let gen = app.players.generation();
         if out.as_ref().map(|o| o.rate != rate || o.channels != ch || out_gen != gen).unwrap_or(true) {
             if let Some(old) = out.take() {
                 old.close(false);
@@ -381,7 +381,7 @@ fn play_url(app: &Arc<App>, player: &Arc<Player>, uri: &str, net: &NetState, lea
         let buf = sbuf.as_mut().unwrap();
         buf.copy_interleaved_ref(decoded);
         let samples = buf.samples();
-        let gen = app.outputs_gen.load(Ordering::Relaxed);
+        let gen = app.players.generation();
         if out.as_ref().map(|o| o.rate != spec.rate || o.channels != ch || out_gen != gen).unwrap_or(true) {
             if let Some(old) = out.take() {
                 old.close(false);
