@@ -185,6 +185,10 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 - **Input devices behind one seam** (`bluetooth/input.rs`, `InputDevices`): evdev on the board,
   `FakeKeyboards` in tests. A paired phone's keyboard works the TV and the receiver; a keyboard of
   a phone that is not paired is left alone.
+- **The sound behind its handle.** The fields of the sound's `App` are private to `audio`; the
+  web, MQTT, DLNA, checks and start-up code use its methods (`watch`, `request_checks`,
+  `player`, `stop_all`, `preempt_phone`, ...). They get the `Bluetooth` handle themselves instead
+  of through the sound.
 - **A test MQTT broker** (`tests/support/broker.rs`): MQTT 3.1.1 over TCP, with last wills and
   retained messages, so the real MQTT code runs in the tests unchanged. The tests check one
   connection for the board, that TV entities go offline with the board's last will, and a volume
@@ -214,8 +218,9 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 
 Still open:
 
-- **`audio` and `cec` still share large state structs.** They split into handles with the audio
-  groups (phase 1), when the sound part gets its new shape anyway.
+- **`cec` still shares a large state struct** with the MQTT and web adapters, the TV link and
+  phone keys. Next: its fields become private to `cec` as the sound's did, then the deeper splits
+  (players and outputs, the CEC model behind its handle).
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with

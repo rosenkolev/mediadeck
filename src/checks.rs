@@ -53,7 +53,7 @@ pub async fn run(app: Arc<App>) {
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(60)) => full = false,
-            _ = app.check_now.notified() => {
+            _ = app.checks_requested() => {
                 full = true;
                 // Seen when a phone connected; the next connection shows it again if it is still true.
                 app.clear_problem("other_sink_stream");
@@ -69,7 +69,7 @@ async fn bus_alive(conn: &Connection) -> bool {
 
 fn privilege_problems(app: &App) {
     let compose = "cap_add: [CHOWN, SETUID, SETGID, SYS_NICE]";
-    match &app.privilege {
+    match app.privilege() {
         Privilege::Root { reason } => {
             let (detail, fix): (String, Vec<String>) = match reason {
                 RootReason::Asked => ("RUN_AS_ROOT is set.".into(), vec!["# remove RUN_AS_ROOT from the environment".into()]),
@@ -339,7 +339,7 @@ fn port_in(spec: &str, port: u16) -> bool {
 
 fn check_data_dir(app: &App) {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    if let Some(e) = app.settings.unreadable() {
+    if let Some(e) = app.settings_unreadable() {
         app.set_problem(
             Problem::new(
                 "data",
@@ -369,7 +369,7 @@ fn check_data_dir(app: &App) {
         );
         return;
     }
-    let test = app.data_dir.join(".write-test");
+    let test = app.data_dir().join(".write-test");
     match std::fs::write(&test, b"ok") {
         Ok(()) => {
             let _ = std::fs::remove_file(&test);
@@ -384,7 +384,7 @@ fn check_data_dir(app: &App) {
                     format!(
                         "The data folder ({}) is not writable: {e}. Settings, paired-phone memory and the Home Assistant \
                          device id are lost on restart.",
-                        app.data_dir.display()
+                        app.data_dir().display()
                     ),
                 )
                 .fix_owned(vec![format!("sudo chown -R {uid}:{gid} <data folder on the host>")])
@@ -395,7 +395,7 @@ fn check_data_dir(app: &App) {
 }
 
 fn check_sound(app: &App, full: bool) {
-    if !app.cards.has_playback() {
+    if !app.cards().has_playback() {
         app.set_problem(
             Problem::new(
                 "sound",
@@ -416,7 +416,7 @@ fn check_sound(app: &App, full: bool) {
 
     // Try each enabled output while nothing plays (our own stream, or an output kept open
     // between songs, would hold it).
-    if app.players.busy() || app.players.any_parked() {
+    if app.outputs_in_use() {
         return;
     }
     let outputs = app.cfg().audio.outputs.clone();
@@ -428,7 +428,7 @@ fn check_sound(app: &App, full: bool) {
         if !full && !known.contains(&id) {
             continue;
         }
-        let errno = match app.cards.probe(&o.device) {
+        let errno = match app.cards().probe(&o.device) {
             Ok(()) => {
                 app.clear_problem(&id);
                 continue;

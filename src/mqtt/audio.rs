@@ -1,6 +1,6 @@
 //! MQTT with Home Assistant discovery.
 
-use crate::application::bluetooth::Command;
+use crate::application::bluetooth::{Bluetooth, Command};
 use crate::audio::app::App;
 use crate::checks::Level;
 use crate::domain::players::output_id;
@@ -15,7 +15,7 @@ pub fn base(app: &App) -> String {
     format!("mediadeck/{}", crate::audio::tv_link::node(app))
 }
 
-pub async fn run(app: Arc<App>, hub: Hub) {
+pub async fn run(app: Arc<App>, hub: Hub, bluetooth: Arc<Bluetooth>) {
     let prefix = app.cfg().mqtt.discovery_prefix.clone();
     let node = crate::audio::tv_link::node(&app);
     let base = base(&app);
@@ -28,8 +28,9 @@ pub async fn run(app: Arc<App>, hub: Hub) {
         let link = link.clone();
         let topic = format!("{base}/state");
         let (prefix, node, base, announced) = (prefix.clone(), node.clone(), base.clone(), announced.clone());
+        let bluetooth = bluetooth.clone();
         tokio::spawn(async move {
-            let mut rx = app.changed.subscribe();
+            let mut rx = app.watch();
             let mut last = String::new();
             let mut shape = discovery_shape(&app);
             loop {
@@ -42,7 +43,7 @@ pub async fn run(app: Arc<App>, hub: Hub) {
                     shape = now;
                     publish_discovery(&app, &link, &prefix, &node, &base, &announced).await;
                 }
-                let payload = state_json(&app);
+                let payload = state_json(&app, &bluetooth);
                 if payload != last {
                     link.publish(&topic, QoS::AtMostOnce, true, payload.clone()).await;
                     last = payload;
@@ -55,23 +56,23 @@ pub async fn run(app: Arc<App>, hub: Hub) {
         match note {
             Note::Connected(broker) => {
                 app.clear_problem("mqtt");
-                *app.mqtt_broker.lock().unwrap() = Some(broker);
-                let (app, link) = (app.clone(), link.clone());
+                app.set_mqtt_broker(Some(broker));
+                let (app, link, bluetooth) = (app.clone(), link.clone(), bluetooth.clone());
                 let (prefix, node, base, announced) = (prefix.clone(), node.clone(), base.clone(), announced.clone());
                 tokio::spawn(async move {
                     publish_discovery(&app, &link, &prefix, &node, &base, &announced).await;
                     link.subscribe(format!("{base}/cmd/#"), QoS::AtLeastOnce).await;
-                    link.publish(format!("{base}/state"), QoS::AtMostOnce, true, state_json(&app)).await;
+                    link.publish(format!("{base}/state"), QoS::AtMostOnce, true, state_json(&app, &bluetooth)).await;
                 });
             }
             Note::Lost(problem) => {
-                *app.mqtt_broker.lock().unwrap() = None;
+                app.set_mqtt_broker(None);
                 app.set_problem(problem);
             }
             Note::Message { topic, payload, .. } => {
                 let payload = String::from_utf8_lossy(&payload).trim().to_string();
                 if let Some(cmd) = topic.strip_prefix(&format!("{base}/cmd/")) {
-                    on_command(&app, cmd, payload);
+                    on_command(&app, &bluetooth, cmd, payload);
                 }
             }
         }
@@ -79,7 +80,7 @@ pub async fn run(app: Arc<App>, hub: Hub) {
 }
 
 /// A command from Home Assistant or a script: `<base>/cmd/<cmd>`.
-fn on_command(app: &App, cmd: &str, payload: String) {
+fn on_command(app: &App, bluetooth: &Bluetooth, cmd: &str, payload: String) {
     if let Some(id) = cmd.strip_prefix("output_volume/") {
         let device = app.cfg().audio.outputs.iter().find(|o| output_id(&o.device) == id).map(|o| o.device.clone());
         if let (Some(device), Ok(v)) = (device, payload.parse::<f32>()) {
@@ -108,7 +109,7 @@ fn on_command(app: &App, cmd: &str, payload: String) {
         // "pair" and "pair_cancel": Home Assistant and scripts.
         "pairing" | "pair" | "pair_cancel" => {
             let open = if cmd == "pairing" { payload.eq_ignore_ascii_case("ON") } else { cmd == "pair" };
-            app.bluetooth.send(if open { Command::OpenPairing } else { Command::ClosePairing });
+            bluetooth.send(if open { Command::OpenPairing } else { Command::ClosePairing });
         }
         "volume" => {
             if let Ok(v) = payload.parse::<f32>() {
@@ -119,24 +120,24 @@ fn on_command(app: &App, cmd: &str, payload: String) {
         }
         "media" => {
             if ["play", "pause", "next", "previous"].contains(&payload.as_str()) {
-                app.bluetooth.send(Command::Media(payload));
+                bluetooth.send(Command::Media(payload));
             }
         }
         "disconnect" => {
-            if let Some(a) = app.bluetooth.active() {
-                app.bluetooth.send(Command::Disconnect(a));
+            if let Some(a) = bluetooth.active() {
+                bluetooth.send(Command::Disconnect(a));
             }
         }
         _ => {}
     }
 }
 
-fn state_json(app: &App) -> String {
+fn state_json(app: &App, bluetooth: &Bluetooth) -> String {
     let player = app.phones_player();
     let st = player.status.lock().unwrap().clone();
-    let phone_track = app.track.lock().unwrap().clone();
-    let phones = app.bluetooth.phones();
-    let active = app.bluetooth.active();
+    let phone_track = app.track();
+    let phones = bluetooth.phones();
+    let active = bluetooth.active();
     let phone = phones
         .iter()
         .find(|p| Some(&p.address) == active.as_ref())
@@ -176,7 +177,7 @@ fn state_json(app: &App) -> String {
         "playback": crate::audio::tv_link::playback(app),
         "phone": phone,
         "track": track,
-        "pairing": app.bluetooth.pairing_open(crate::audio::app::now()),
+        "pairing": bluetooth.pairing_open(crate::audio::app::now()),
         "outputs": outputs,
         "output_volumes": output_volumes,
         "group_volumes": group_volumes,
@@ -186,7 +187,7 @@ fn state_json(app: &App) -> String {
 
 /// What the discovery messages depend on; a change publishes them again.
 fn discovery_shape(app: &App) -> (u64, String) {
-    (app.outputs_gen.load(std::sync::atomic::Ordering::Relaxed), app.cfg().name.clone())
+    (app.outputs_generation(), app.cfg().name.clone())
 }
 
 /// Entities of earlier versions: settings and phone controls live in the web UI only now.

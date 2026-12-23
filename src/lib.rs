@@ -140,7 +140,7 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
         audio: std::sync::Arc::new(audio::phone_audio::SoundForPhones(app.clone())),
         settings: settings.clone(),
         bluetooth: bluetooth.clone(),
-        last_phone_file: app.data_dir.join("last_device"),
+        last_phone_file: app.data_dir().join("last_device"),
     };
     match bluez {
         Bluez::System => tokio::spawn(infrastructure::bluez::run(parts, bt_rx)),
@@ -151,7 +151,7 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     // One MQTT connection for the sound and every HDMI port; its last will marks the board offline.
     let hub = mqtt::hub::Hub::new(&audio::tv_link::node(&app), &format!("{}/availability", mqtt::audio::base(&app)));
     tokio::spawn(hub.clone().run(app.cfg().mqtt.clone()));
-    tokio::spawn(mqtt::audio::run(app.clone(), hub.clone()));
+    tokio::spawn(mqtt::audio::run(app.clone(), hub.clone(), bluetooth.clone()));
     tokio::spawn(audio::tv_link::run(app.clone()));
     tokio::spawn(checks::run(app.clone()));
     if settings.get().dlna.enabled {
@@ -182,7 +182,7 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
         }
     }
     if !gateways.is_empty() {
-        let _ = app.tv.set(std::sync::Arc::new(cec::tv_ports::LocalPorts(gateways.clone())));
+        app.connect_tv(std::sync::Arc::new(cec::tv_ports::LocalPorts(gateways.clone())));
         tokio::spawn(audio::tv_link::listen(app.clone()));
     }
     // Phone keys go to the first running HDMI port.
@@ -198,7 +198,7 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     }
 
     let pages = web::Pages {
-        audio: web::audio::router(app.clone()),
+        audio: web::audio::router(app.clone(), bluetooth.clone()),
         tv: gateways.first().map(|main| web::cec::router(gateways.clone(), main.clone(), bluetooth.clone())),
         dlna: settings.get().dlna.enabled.then(|| dlna::renderer::router(app.clone())),
     };
@@ -211,8 +211,7 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     if settings.get().dlna.enabled {
         dlna::ssdp::goodbye(&app).await;
     }
-    app.players.stop_source(audio::app::Source::Bluetooth);
-    app.players.stop_source(audio::app::Source::Network);
+    app.stop_all();
     if let Err(e) = settings.flush() {
         log::warn!("cannot save the settings: {e}");
     }

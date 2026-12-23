@@ -88,7 +88,7 @@ pub async fn run(app: Arc<App>) {
     log::info!("SSDP announcing DLNA renderer");
     let local_ip = || crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default();
 
-    let mut changed = app.changed.subscribe();
+    let mut changed = app.watch();
     let mut announced = renderers(&app);
     let mut renew = tokio::time::interval(Duration::from_secs(RENEW_SECS));
     let mut buf = [0u8; 2048];

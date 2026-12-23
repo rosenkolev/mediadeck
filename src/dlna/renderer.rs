@@ -2,7 +2,6 @@
 //! can play here: one renderer per player. Events are not supported: SUBSCRIBE is rejected and
 //! controllers fall back to polling.
 
-use crate::application::bluetooth::Command;
 use crate::audio::app::{App, NetworkPlayback, Source};
 use crate::audio::player::run_network;
 use crate::audio::players::Player;
@@ -44,7 +43,7 @@ impl Renderers {
         }
         let mut all = self.all.lock().unwrap();
         let make = || {
-            let player = self.app.players.get(player);
+            let player = self.app.player(player);
             Arc::new(Dlna { app: self.app.clone(), player, media: Mutex::new(Media::default()) })
         };
         Some(all.entry(player.to_string()).or_insert_with(make).clone())
@@ -59,9 +58,9 @@ pub fn udn(app: &App, player: &str) -> String {
     let first = audio.outputs.first().map(|o| players::output_id(&o.device));
     let keeps_id = player == players::MAIN_GROUP || (!main && first.as_deref() == Some(player));
     if keeps_id {
-        return format!("uuid:{}", app.uid);
+        return format!("uuid:{}", app.uid());
     }
-    derived_udn(&app.uid, player)
+    derived_udn(app.uid(), player)
 }
 
 /// FNV-1a, 64 bits: a small stable hash.
@@ -376,7 +375,7 @@ impl Dlna {
         let (lease, prev) = self.player.output.claim(Source::Network, None);
         let resume_bluetooth = self.app.cfg().audio.resume_bluetooth;
         if let Takeover::PausePhone { phone, resume } = network_takes_over(prev.as_ref(), resume_bluetooth) {
-            self.app.bluetooth.send(Command::Preempted(phone.clone()));
+            self.app.preempt_phone(&phone);
             if resume {
                 *self.player.net.resume.lock().unwrap() = Some(phone);
             }

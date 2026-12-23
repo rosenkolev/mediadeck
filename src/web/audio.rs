@@ -1,11 +1,11 @@
 //! Web UI and JSON API.
 
-use crate::application::bluetooth::Command;
+use crate::application::bluetooth::{Bluetooth, Command};
 use crate::audio::app::App;
 use crate::domain::players::{Group, GroupError};
 use crate::domain::settings::{safe_alsa_device, safe_alsa_mixer};
 use crate::web::audio_settings::AudioPage;
-use axum::extract::{Path, State};
+use axum::extract::{FromRef, Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -15,8 +15,27 @@ use std::sync::Arc;
 
 const INDEX: &str = include_str!("../../web/index.html");
 
+/// What the handlers use: the sound, and the Bluetooth handle for pairing and phones.
+#[derive(Clone)]
+struct Page {
+    sound: Arc<App>,
+    bluetooth: Arc<Bluetooth>,
+}
+
+impl FromRef<Page> for Arc<App> {
+    fn from_ref(page: &Page) -> Self {
+        page.sound.clone()
+    }
+}
+
+impl FromRef<Page> for Arc<Bluetooth> {
+    fn from_ref(page: &Page) -> Self {
+        page.bluetooth.clone()
+    }
+}
+
 /// The audio page and its API.
-pub fn router(app: Arc<App>) -> Router {
+pub fn router(app: Arc<App>, bluetooth: Arc<Bluetooth>) -> Router {
     Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
         .route("/api/state", get(state))
@@ -37,7 +56,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/checks", post(run_checks))
         .route("/api/bluetooth-name", post(bluetooth_name))
         .route("/api/links", get(links).put(put_links))
-        .with_state(app)
+        .with_state(Page { sound: app, bluetooth })
 }
 
 async fn state(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
@@ -46,7 +65,7 @@ async fn state(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
 
 async fn outputs(State(app): State<Arc<App>>) -> Response {
     // Opens every sound card's mixer: blocking work, kept off the async thread.
-    match tokio::task::spawn_blocking(move || app.cards.list()).await {
+    match tokio::task::spawn_blocking(move || app.cards().list()).await {
         Ok(list) => Json(list).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -68,7 +87,7 @@ async fn put_config(State(app): State<Arc<App>>, Json(page): Json<AudioPage>) ->
     let old = app.cfg();
     let restart_needed = page.needs_restart(&old);
     let keep_changed = page.keep_hdmi_on != old.audio.keep_hdmi_on;
-    app.settings.update(|s| page.apply_to(s));
+    app.update_settings(|s| page.apply_to(s));
     app.set_outputs(page.outputs_with_live_volumes(&old));
     if keep_changed {
         crate::audio::hdmi::sync(&app);
@@ -89,7 +108,7 @@ async fn links(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
             v
         })
         .collect();
-    let links = app.links.lock().unwrap().clone();
+    let links = app.links();
     Json(serde_json::json!({ "links": links, "gateways": gateways }))
 }
 
@@ -115,27 +134,27 @@ struct NameReq {
 
 /// Rename the Bluetooth adapter. BlueZ keeps the name; the speaker and
 /// the TV page both show it.
-async fn bluetooth_name(State(app): State<Arc<App>>, Json(req): Json<NameReq>) -> StatusCode {
+async fn bluetooth_name(State(bluetooth): State<Arc<Bluetooth>>, Json(req): Json<NameReq>) -> StatusCode {
     let name: String = req.name.trim().chars().take(248).collect();
     if name.is_empty() {
         return StatusCode::BAD_REQUEST;
     }
-    app.bluetooth.send(Command::Rename(name));
+    bluetooth.send(Command::Rename(name));
     StatusCode::NO_CONTENT
 }
 
 async fn run_checks(State(app): State<Arc<App>>) -> StatusCode {
-    app.check_now.notify_one();
+    app.request_checks();
     StatusCode::NO_CONTENT
 }
 
-async fn pair(State(app): State<Arc<App>>) -> StatusCode {
-    app.bluetooth.send(Command::OpenPairing);
+async fn pair(State(bluetooth): State<Arc<Bluetooth>>) -> StatusCode {
+    bluetooth.send(Command::OpenPairing);
     StatusCode::NO_CONTENT
 }
 
-async fn pair_cancel(State(app): State<Arc<App>>) -> StatusCode {
-    app.bluetooth.send(Command::ClosePairing);
+async fn pair_cancel(State(bluetooth): State<Arc<Bluetooth>>) -> StatusCode {
+    bluetooth.send(Command::ClosePairing);
     StatusCode::NO_CONTENT
 }
 
@@ -242,17 +261,17 @@ async fn restore_volumes(State(app): State<Arc<App>>) -> StatusCode {
     StatusCode::NO_CONTENT
 }
 
-async fn media(State(app): State<Arc<App>>, Path(action): Path<String>) -> StatusCode {
+async fn media(State(bluetooth): State<Arc<Bluetooth>>, Path(action): Path<String>) -> StatusCode {
     match action.as_str() {
         "play" | "pause" | "next" | "previous" => {
-            app.bluetooth.send(Command::Media(action));
+            bluetooth.send(Command::Media(action));
             StatusCode::NO_CONTENT
         }
         _ => StatusCode::NOT_FOUND,
     }
 }
 
-async fn device(State(app): State<Arc<App>>, Path((addr, action)): Path<(String, String)>) -> StatusCode {
+async fn device(State(bluetooth): State<Arc<Bluetooth>>, Path((addr, action)): Path<(String, String)>) -> StatusCode {
     let valid = addr.len() == 17 && addr.chars().all(|c| c.is_ascii_hexdigit() || c == ':');
     if !valid {
         return StatusCode::BAD_REQUEST;
@@ -265,6 +284,6 @@ async fn device(State(app): State<Arc<App>>, Path((addr, action)): Path<(String,
         "play" => Command::Resume(addr),
         _ => return StatusCode::NOT_FOUND,
     };
-    app.bluetooth.send(cmd);
+    bluetooth.send(cmd);
     StatusCode::NO_CONTENT
 }

@@ -45,39 +45,39 @@ pub struct Stats {
 }
 
 pub struct App {
-    pub data_dir: PathBuf,
+    pub(in crate::audio) data_dir: PathBuf,
     /// Stable id of this installation (MQTT node id, DLNA UDN).
-    pub uid: String,
-    pub settings: Arc<SettingsService>,
+    pub(in crate::audio) uid: String,
+    pub(in crate::audio) settings: Arc<SettingsService>,
     /// What the phone plays, from AVRCP.
-    pub track: Mutex<Track>,
-    pub stats: Stats,
-    pub bluetooth: Arc<Bluetooth>,
-    pub changed: watch::Sender<u64>,
+    pub(in crate::audio) track: Mutex<Track>,
+    pub(in crate::audio) stats: Stats,
+    pub(in crate::audio) bluetooth: Arc<Bluetooth>,
+    pub(in crate::audio) changed: watch::Sender<u64>,
     /// Each group, and each output in no group, plays on its own.
-    pub players: Players,
+    pub(in crate::audio) players: Players,
     /// Bumped when the outputs or groups change; running streams reopen their outputs.
-    pub outputs_gen: AtomicU64,
+    pub(in crate::audio) outputs_gen: AtomicU64,
     /// Unix seconds since every player went idle (0 = something plays).
     idle_since: AtomicU64,
     /// User the app runs as (see `privilege`).
-    pub privilege: crate::privilege::Privilege,
+    pub(in crate::audio) privilege: crate::privilege::Privilege,
     /// Setup problems, most severe first (see `checks`).
     problems: Problems,
     /// Run the setup checks now.
-    pub check_now: tokio::sync::Notify,
+    pub(in crate::audio) check_now: tokio::sync::Notify,
     /// The HDMI ports with TV control, once they are found.
-    pub tv: std::sync::OnceLock<Arc<dyn crate::audio::tv_link::TvPorts>>,
+    pub(in crate::audio) tv: std::sync::OnceLock<Arc<dyn crate::audio::tv_link::TvPorts>>,
     /// Linked HDMI ports and their rules (see `tv_link`).
-    pub links: Mutex<Vec<crate::audio::tv_link::Link>>,
+    pub(in crate::audio) links: Mutex<Vec<crate::audio::tv_link::Link>>,
     /// What the TV link remembers between events.
-    pub link_state: crate::audio::tv_link::LinkState,
+    pub(in crate::audio) link_state: crate::audio::tv_link::LinkState,
     /// The HDMI ports and EDIDs the outputs learned (`hdmi.json`), once read.
-    pub hdmi_learned: Mutex<Option<std::collections::HashMap<String, crate::audio::hdmi::Learned>>>,
+    pub(in crate::audio) hdmi_learned: Mutex<Option<std::collections::HashMap<String, crate::audio::hdmi::Learned>>>,
     /// The broker ("host:port") while connected.
-    pub mqtt_broker: Mutex<Option<String>>,
+    pub(in crate::audio) mqtt_broker: Mutex<Option<String>>,
     /// The sound cards: ALSA, or fakes in tests.
-    pub cards: Arc<dyn crate::audio::cards::SoundCards>,
+    pub(in crate::audio) cards: Arc<dyn crate::audio::cards::SoundCards>,
 }
 
 impl App {
@@ -147,6 +147,97 @@ impl App {
 
     pub fn problems(&self) -> Vec<Problem> {
         self.problems.all()
+    }
+
+    // ---------------------------------------------------------------- the handle
+    // What the other modules (web, MQTT, DLNA, checks, start-up) use; the fields stay inside
+    // the sound module.
+
+    /// Ticks on every change of what the sound shows.
+    pub fn watch(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Ask the setup checks to run now.
+    pub fn request_checks(&self) {
+        self.check_now.notify_one();
+    }
+
+    /// Returns when the setup checks were asked to run.
+    pub async fn checks_requested(&self) {
+        self.check_now.notified().await;
+    }
+
+    pub fn privilege(&self) -> &crate::privilege::Privilege {
+        &self.privilege
+    }
+
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    /// Stable id of this installation.
+    pub fn uid(&self) -> &str {
+        &self.uid
+    }
+
+    pub fn cards(&self) -> &dyn crate::audio::cards::SoundCards {
+        self.cards.as_ref()
+    }
+
+    /// Why the settings file could not be read at start, if it could not.
+    pub fn settings_unreadable(&self) -> Option<String> {
+        self.settings.unreadable().map(String::from)
+    }
+
+    pub fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
+        self.settings.update(change);
+    }
+
+    /// Something plays, or an output is kept open between songs.
+    pub fn outputs_in_use(&self) -> bool {
+        self.players.busy() || self.players.any_parked()
+    }
+
+    /// A player's running state; made when first asked for.
+    pub fn player(&self, id: &str) -> Arc<Player> {
+        self.players.get(id)
+    }
+
+    /// Stop every phone and network stream (MediaDeck stops).
+    pub fn stop_all(&self) {
+        self.players.stop_source(Source::Bluetooth);
+        self.players.stop_source(Source::Network);
+    }
+
+    /// Network playback took the sound from this phone: it pauses and stays connected.
+    pub fn preempt_phone(&self, phone: &str) {
+        self.bluetooth.send(Command::Preempted(phone.to_string()));
+    }
+
+    /// The broker ("host:port") while connected, for the web page.
+    pub fn set_mqtt_broker(&self, broker: Option<String>) {
+        *self.mqtt_broker.lock().unwrap() = broker;
+    }
+
+    /// Changes when the outputs or groups change.
+    pub fn outputs_generation(&self) -> u64 {
+        self.outputs_gen.load(Ordering::Relaxed)
+    }
+
+    /// What the phone plays.
+    pub fn track(&self) -> Track {
+        self.track.lock().unwrap().clone()
+    }
+
+    /// The HDMI ports with TV control and their rules.
+    pub fn links(&self) -> Vec<crate::audio::tv_link::Link> {
+        self.links.lock().unwrap().clone()
+    }
+
+    /// The HDMI ports with TV control, once they are found at start.
+    pub fn connect_tv(&self, ports: Arc<dyn crate::audio::tv_link::TvPorts>) {
+        let _ = self.tv.set(ports);
     }
 
     pub fn cfg(&self) -> Arc<Settings> {
