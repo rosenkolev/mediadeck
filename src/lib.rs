@@ -24,6 +24,7 @@ mod net;
 mod privilege;
 mod web;
 
+pub use bluetooth::fake_bluez::{FakeBluez, FakePhones};
 pub use cec::sys::Found as CecAdapter;
 pub use domain::settings::Overrides;
 pub use privilege::Privilege;
@@ -36,6 +37,15 @@ pub struct Start {
     pub overrides: Overrides,
     pub privilege: Privilege,
     pub cec_adapters: Vec<CecAdapter>,
+    pub bluez: Bluez,
+}
+
+/// The Bluetooth stack MediaDeck talks to.
+pub enum Bluez {
+    /// BlueZ on the system D-Bus.
+    System,
+    /// Fake phones, for tests.
+    Fake(FakeBluez),
 }
 
 /// The real board: the environment, the HDMI-CEC adapters, the "Keep HDMI on" helper (it keeps
@@ -48,12 +58,12 @@ pub fn board(data_dir: PathBuf) -> Start {
     let peeked = infrastructure::settings_file::SettingsFile::new(&data_dir).peek();
     let web_port = overrides.web_port.or(peeked.map(|s| s.web.port)).unwrap_or(8780);
     let privilege = privilege::drop_root(&data_dir, web_port, &paths);
-    Start { data_dir, overrides, privilege, cec_adapters }
+    Start { data_dir, overrides, privilege, cec_adapters, bluez: Bluez::System }
 }
 
 /// Run until `stop` completes, then save and stop. Needs a tokio runtime with time and I/O.
 pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
-    let Start { data_dir, overrides, privilege, cec_adapters: adapters } = start;
+    let Start { data_dir, overrides, privilege, cec_adapters: adapters, bluez } = start;
     // Each part keeps its own data folder.
     let (audio_dir, cec_dir) = (data_dir.join("audio"), data_dir.join("cec"));
     for dir in [&audio_dir, &cec_dir] {
@@ -90,7 +100,10 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
         bluetooth: bluetooth.clone(),
         last_phone_file: app.data_dir.join("last_device"),
     };
-    tokio::spawn(infrastructure::bluez::run(parts, bt_rx));
+    match bluez {
+        Bluez::System => tokio::spawn(infrastructure::bluez::run(parts, bt_rx)),
+        Bluez::Fake(fake) => tokio::spawn(bluetooth::fake_bluez::run(parts, bt_rx, fake)),
+    };
     let audio = app.clone();
     tokio::spawn(on_change(bluetooth.watch(), move || audio.notify()));
     // One MQTT connection for the sound and every HDMI port; its last will marks the board offline.

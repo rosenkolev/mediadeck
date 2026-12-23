@@ -418,7 +418,7 @@ async fn session(parts: &Parts, rx: &mut mpsc::UnboundedReceiver<Command>, first
 }
 
 /// The adapter's name, as the speaker's name (Home Assistant, DLNA, the web UI).
-fn set_name(settings: &SettingsService, bluetooth: &Bluetooth, alias: String) {
+pub(crate) fn set_name(settings: &SettingsService, bluetooth: &Bluetooth, alias: String) {
     if alias.is_empty() || settings.get().name == alias {
         return;
     }

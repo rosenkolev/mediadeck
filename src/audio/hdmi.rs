@@ -260,8 +260,13 @@ fn learned_path(app: &App) -> PathBuf {
     app.data_dir.join("hdmi.json")
 }
 
+/// What was learned, read from the file once and then kept in memory.
 fn load_learned(app: &App) -> HashMap<String, Learned> {
-    std::fs::read_to_string(learned_path(app)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    let mut cache = app.hdmi_learned.lock().unwrap();
+    let all = cache.get_or_insert_with(|| {
+        std::fs::read_to_string(learned_path(app)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    });
+    all.clone()
 }
 
 /// What the app knows about this output's port.
@@ -289,6 +294,7 @@ pub fn learn(app: &App, device: &str, eld: &[u8]) -> bool {
             log::warn!("cannot save {}", learned_path(app).display());
         }
     }
+    *app.hdmi_learned.lock().unwrap() = Some(all);
     // A new EDID while the port is kept on: use it.
     if app.cfg().audio.keep_hdmi_on {
         apply(app, device);

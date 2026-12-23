@@ -1,3 +1,4 @@
-//! Bluetooth parts not split into the layers yet: SBC decoding and phone keys.
+//! Bluetooth parts not split into the layers yet: SBC, phone keys, and the fake BlueZ for tests.
+pub mod fake_bluez;
 pub mod keys;
 pub mod sbc;

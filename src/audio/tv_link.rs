@@ -36,12 +36,27 @@ fn playback_changes(app: &App, player: &str) -> u64 {
     app.link_state.playback_changes.lock().unwrap().get(player).copied().unwrap_or_default()
 }
 
-/// The player a port belongs to: the one with an output on that HDMI port, else the one phones
-/// play on.
-fn port_player(app: &App, node: &str) -> Option<String> {
-    let port = gateway(app, node).and_then(|g| g.state).and_then(|s| s.bus.physical_address);
+/// A running port now, and the player it belongs to: the one with an output on that HDMI
+/// port, else the one phones play on.
+struct PortNow {
+    gateway: Gateway,
+    player: Option<String>,
+}
+
+/// The running ports by node, each worked out once.
+fn ports_now(app: &App) -> BTreeMap<String, PortNow> {
+    let cfg = app.cfg();
     let addresses = crate::audio::hdmi::learned_addresses(app);
-    players::port_player(&app.cfg().audio, &addresses, port.as_deref()).map(|p| p.id)
+    let ports = gateways(app).into_iter().map(|gateway| {
+        let address = gateway.state.as_ref().and_then(|s| s.bus.physical_address.as_deref());
+        let player = players::port_player(&cfg.audio, &addresses, address).map(|p| p.id);
+        (gateway.info.node.clone(), PortNow { gateway, player })
+    });
+    ports.collect()
+}
+
+fn port_player(app: &App, node: &str) -> Option<String> {
+    ports_now(app).remove(node)?.player
 }
 
 /// One linked gateway and what the speaker does with it.
@@ -336,7 +351,10 @@ pub async fn run(app: Arc<App>) {
         if rx.changed().await.is_err() {
             return;
         }
-        for id in players::players(&app.cfg().audio).into_iter().map(|p| p.id) {
+        let ports = ports_now(&app);
+        let ids: Vec<String> = players::players(&app.cfg().audio).into_iter().map(|p| p.id).collect();
+        last.retain(|id, _| ids.contains(id)); // removed players
+        for id in ids {
             let player = app.players.get(&id);
             let (now, source) = (player_playback(&app, &player), player.output.current());
             let (before, mut last_source) = last.get(&id).copied().unwrap_or(("idle", Source::Idle));
@@ -346,19 +364,25 @@ pub async fn run(app: Arc<App>) {
             if now != before {
                 *app.link_state.playback_changes.lock().unwrap().entry(id.clone()).or_default() += 1;
                 if now == "playing" {
-                    fire(&app, &id, "playing", Some(source));
+                    fire(&app, &ports, &id, "playing", Some(source));
                 } else if before == "playing" {
-                    fire(&app, &id, "idle", Some(last_source));
+                    fire(&app, &ports, &id, "idle", Some(last_source));
                 }
             }
             last.insert(id, (now, last_source));
         }
         let phone = phone_connected(&app);
         if phone != last_phone {
-            fire(&app, &app.phones_player().id, if phone { "phone_connected" } else { "phone_disconnected" }, None);
+            fire(
+                &app,
+                &ports,
+                &app.phones_player().id,
+                if phone { "phone_connected" } else { "phone_disconnected" },
+                None,
+            );
             last_phone = phone;
         }
-        report_volumes(&app, &mut shown);
+        report_volumes(&app, &ports, &mut shown);
     }
 }
 
@@ -367,21 +391,21 @@ const AUTO_KEYS: [&str; 5] = ["play", "pause", "stop", "next", "previous"];
 
 /// Show every port's volume on its TV now, e.g. when TV volume keys were just turned on.
 pub fn show_volumes(app: &Arc<App>) {
-    report_volumes(app, &mut BTreeMap::new());
+    report_volumes(app, &ports_now(app), &mut BTreeMap::new());
 }
 
 /// The gateway's virtual audio system shows the volume of the port's player on the TV. Only
 /// volumes that differ from `shown` (by port) are sent.
-fn report_volumes(app: &Arc<App>, shown: &mut BTreeMap<String, u8>) {
+fn report_volumes(app: &Arc<App>, ports: &BTreeMap<String, PortNow>, shown: &mut BTreeMap<String, u8>) {
     let cfg = app.cfg();
     for link in links(app) {
         let Some(device) = link.volume_device().map(String::from) else { continue };
+        let Some(port) = ports.get(&link.gateway) else { continue };
         // Only to a device the gateway has (a port without the virtual audio system has none).
-        let known = gateway(app, &link.gateway).and_then(|g| g.devices);
-        if !known.is_some_and(|d| d.devices.iter().any(|x| x.id == device)) {
+        if !port.gateway.devices.as_ref().is_some_and(|d| d.devices.iter().any(|x| x.id == device)) {
             continue;
         }
-        let Some(volume) = port_player(app, &link.gateway).and_then(|p| players::volume(&cfg.audio, &p)) else {
+        let Some(volume) = port.player.as_deref().and_then(|p| players::volume(&cfg.audio, p)) else {
             continue;
         };
         if shown.insert(link.gateway.clone(), volume) == Some(volume) {
@@ -397,8 +421,9 @@ fn report_volumes(app: &Arc<App>, shown: &mut BTreeMap<String, u8>) {
 }
 
 /// Run the rules for `when` on the ports of `player`.
-fn fire(app: &Arc<App>, player: &str, when: &str, source: Option<Source>) {
-    for link in links(app).into_iter().filter(|l| port_player(app, &l.gateway).as_deref() == Some(player)) {
+fn fire(app: &Arc<App>, ports: &BTreeMap<String, PortNow>, player: &str, when: &str, source: Option<Source>) {
+    let of_player = |l: &Link| ports.get(&l.gateway).and_then(|p| p.player.as_deref()) == Some(player);
+    for link in links(app).into_iter().filter(of_player) {
         let auto = if link.auto { auto_rules(app, &link) } else { Vec::new() };
         for rule in link.rules.iter().chain(&auto).filter(|r| r.when == when) {
             let source_ok = match (rule.source.as_str(), source) {
@@ -583,9 +608,10 @@ mod tests {
         let link = Link { gateway: "tv1".into(), rules: vec![rule], ..Default::default() };
         let (app, ports) = app_with(link, vec!["audio"]);
         let phones = app.phones_player().id.clone();
-        fire(&app, &phones, "playing", Some(Source::Bluetooth));
-        fire(&app, &phones, "idle", Some(Source::Bluetooth));
-        fire(&app, "another_player", "playing", Some(Source::Network));
+        let now = ports_now(&app);
+        fire(&app, &now, &phones, "playing", Some(Source::Bluetooth));
+        fire(&app, &now, &phones, "idle", Some(Source::Bluetooth));
+        fire(&app, &now, "another_player", "playing", Some(Source::Network));
         let commands = sent(&ports).await;
         assert_eq!(commands.len(), 1, "only the rules of the port's own player");
         assert_eq!((commands[0].0.as_str(), commands[0].1.action), ("tv1", Action::SessionStart));

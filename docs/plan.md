@@ -167,6 +167,11 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 - `tests/app.rs` runs the whole program in the test process, without hardware, and uses it through
   the web API. `lib.rs` builds the parts and connects them; `main.rs` only reads the board
   (`board`) and waits for the stop signal.
+- **Fake BlueZ** (`bluetooth/fake_bluez.rs`): phones that pair in the pairing window, connect,
+  play and pause. It takes the real session's commands, fills the same `Bluetooth` handle and
+  plays through the same `PhoneAudio` port; a playing phone sends a real SBC tone over RTP. The
+  whole-app tests use it: pairing, a phone that plays, the phone that plays last wins, and the
+  page's pause.
 - **Audio groups, without the page yet.** The rules are in `domain/players.rs`. Each player has its own
   sound owner, status and open outputs (`audio/players.rs`), and its own DLNA renderer. The main volume
   of older settings files becomes a group of the outputs that were on. Phones, the TV link and the old
@@ -193,7 +198,7 @@ Still open:
 
 - **`audio` and `cec` still share large state structs.** They split into handles with the audio
   groups (phase 1), when the sound part gets its new shape anyway.
-- **Fake BlueZ, ALSA and CEC adapters** for whole-app tests with phones and a TV.
+- **Fake ALSA and CEC adapters** for whole-app tests with sound cards and a TV.
 - **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with

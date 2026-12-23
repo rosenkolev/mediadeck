@@ -58,6 +58,7 @@
     "Condvar",
     "ctls",
     "ctype",
+    "Datagram",
     "dbus",
     "Denon",
     "Deque",

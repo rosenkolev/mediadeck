@@ -686,7 +686,9 @@ const ACTIONS = {
   check(a, b, el) {
     el.disabled = true;
     el.textContent = "Checking…";
-    send("api/checks").then(() => setTimeout(loadAll, CHECK_WAIT_MS), fail);
+    // Draw again even when the checks find the same: the button is "Checking…" until then.
+    const done = () => { ui.shown = ""; return loadAll(); };
+    send("api/checks").then(() => setTimeout(done, CHECK_WAIT_MS), fail);
     return KEEP;
   },
   copy(a, b, el) {

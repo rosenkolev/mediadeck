@@ -1,11 +1,15 @@
 //! MediaDeck as a whole: the real program, in this process, used through its web page API.
-//! Bluetooth, sound cards and HDMI-CEC are missing here, as on a fresh install without them.
+//! Phones are fake (`FakePhones`); sound cards and HDMI-CEC are missing, as on a board without them.
 
-use mediadeck::{Overrides, Privilege, Start};
+use mediadeck::{Bluez, FakeBluez, FakePhones, Overrides, Privilege, Start};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a change may take to show in the state.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const PIXEL: &str = "A4:C3:F0:11:22:33";
+const GALAXY: &str = "5C:CB:99:44:55:66";
 const NO_CONTENT: u16 = 204;
 /// A user id that is not root.
 const TEST_UID: u32 = 1000;
@@ -16,17 +20,22 @@ struct Deck {
     thread: Option<std::thread::JoinHandle<()>>,
     port: u16,
     data: PathBuf,
+    phones: FakePhones,
 }
 
 impl Deck {
     fn start(name: &str, overrides: Overrides) -> Deck {
+        Deck::start_with(name, overrides, FakePhones::new())
+    }
+
+    fn start_with(name: &str, overrides: Overrides, bluetooth: (FakePhones, FakeBluez)) -> Deck {
         let data = std::env::temp_dir().join(format!("mediadeck-it-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
-        Deck::start_in(data, overrides)
+        Deck::start_in(data, overrides, bluetooth)
     }
 
-    fn start_in(data: PathBuf, overrides: Overrides) -> Deck {
+    fn start_in(data: PathBuf, overrides: Overrides, (phones, bluez): (FakePhones, FakeBluez)) -> Deck {
         let port = free_port();
         let overrides = Overrides { web_port: Some(port), mqtt_enabled: Some(false), ..overrides };
         let start = Start {
@@ -34,6 +43,7 @@ impl Deck {
             overrides,
             privilege: Privilege::Started { uid: TEST_UID },
             cec_adapters: Vec::new(),
+            bluez: Bluez::Fake(bluez),
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
@@ -42,7 +52,7 @@ impl Deck {
                 let _ = stopped.await;
             }));
         });
-        let deck = Deck { stop: Some(stop), thread: Some(thread), port, data };
+        let deck = Deck { stop: Some(stop), thread: Some(thread), port, data, phones };
         deck.wait_until_up();
         deck
     }
@@ -62,6 +72,27 @@ impl Deck {
     /// A call as MediaDeck's own page makes it.
     fn page_call(&self, method: &str, path: &str) -> ureq::Request {
         ureq::request(method, &self.url(path)).set("X-Web-UI", "1").set("Sec-Fetch-Site", "same-origin")
+    }
+
+    /// The state once `ready` holds; fails after a while.
+    fn state_when(&self, what: &str, ready: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let started = Instant::now();
+        loop {
+            let state = self.json("/api/state");
+            if ready(&state) {
+                return state;
+            }
+            assert!(started.elapsed() < SETTLE_TIMEOUT, "{what}: {state}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// A phone pairs in the pairing window, as a user does.
+    fn pair(&self, address: &str, name: &str) {
+        assert_eq!(status(self.page_call("POST", "/api/pair").call()), NO_CONTENT);
+        self.state_when("pairing opens", |s| s["pairing_secs_left"].as_u64() > Some(0));
+        self.phones.pair(address, name);
+        self.state_when("the phone shows up", |s| phone(s, address).is_some_and(|p| p["connected"] == true));
     }
 
     fn json(&self, path: &str) -> serde_json::Value {
@@ -94,7 +125,12 @@ impl Deck {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // MediaDeck panicked: fail the test with its panic, not a later timeout.
+            if let Err(panic) = thread.join() {
+                if !std::thread::panicking() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
         }
     }
 }
@@ -139,7 +175,7 @@ fn the_api_answers_only_its_own_page() {
     let deck = Deck::start("access", Overrides::default());
     assert_eq!(status(ureq::get(&deck.url("/api/state")).call()), 403);
     let state = deck.json("/api/state");
-    assert_eq!(state["status"]["bluez_ok"], false);
+    assert_eq!(state["status"]["bluez_ok"], true, "the fake BlueZ answers");
     assert_eq!(state["source"], "idle");
     assert_eq!(state["name"], "MediaDeck");
 }
@@ -170,7 +206,7 @@ fn settings_are_saved_and_survive_a_restart() {
     assert_eq!(saved["audio"]["latency_ms"], 300);
     assert_eq!(saved["mqtt"]["password"], "", "values from the environment are never saved");
 
-    let again = Deck::start_in(data, Overrides::default());
+    let again = Deck::start_in(data, Overrides::default(), FakePhones::new());
     assert_eq!(again.json("/api/config")["latency_ms"], 300);
     assert_eq!(again.json("/api/config")["keep_hdmi_on"], true);
 }
@@ -186,7 +222,7 @@ fn unsafe_sound_devices_are_refused() {
 
 #[test]
 fn pairing_without_bluetooth_does_not_open_a_window() {
-    let deck = Deck::start("pairing", Overrides::default());
+    let deck = Deck::start_with("pairing", Overrides::default(), FakePhones::without_adapter());
     assert_eq!(status(deck.page_call("POST", "/api/pair").call()), 204);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(deck.json("/api/state")["pairing_secs_left"], 0);
@@ -225,4 +261,59 @@ fn a_group_needs_two_outputs() {
     let deck = Deck::start("small-group", Overrides::default());
     let group = serde_json::json!({ "name": "Alone", "default_volume": 40, "outputs": ["default"] });
     assert_eq!(deck.send_json("POST", "/api/groups", group).0, 400);
+}
+
+/// A phone in the state's list of paired phones.
+fn phone<'a>(state: &'a serde_json::Value, address: &str) -> Option<&'a serde_json::Value> {
+    state["status"]["devices"].as_array()?.iter().find(|p| p["address"] == address)
+}
+
+#[test]
+fn a_phone_pairs_only_while_the_board_is_visible() {
+    let deck = Deck::start("pair-window", Overrides::default());
+    deck.phones.pair(PIXEL, "Pixel 9");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(phone(&deck.json("/api/state"), PIXEL).is_none(), "hidden: no pairing");
+    deck.pair(PIXEL, "Pixel 9");
+    assert_eq!(status(deck.page_call("POST", "/api/pair/cancel").call()), NO_CONTENT);
+    deck.state_when("pairing closes", |s| s["pairing_secs_left"] == 0);
+}
+
+#[test]
+fn a_phone_plays_on_the_player_phones_play_on() {
+    let deck = Deck::start("phone-plays", Overrides::default());
+    deck.pair(PIXEL, "Pixel 9");
+    deck.phones.play(PIXEL);
+    let state = deck.state_when("the phone's stream plays", |s| {
+        s["source"] == "bluetooth" && s["status"]["stream"]["codec"].is_string()
+    });
+    assert_eq!(state["status"]["active_device"], PIXEL);
+    assert_eq!(state["status"]["stream"]["sample_rate"], 44100);
+    assert!(state["stats"]["packets"].as_u64() > Some(0));
+    assert_eq!(state["stats"]["decode_errors"], 0, "the phone's SBC decodes");
+    deck.phones.pause(PIXEL);
+    deck.state_when("the stream ends", |s| s["source"] == "idle");
+}
+
+#[test]
+fn the_phone_that_plays_last_gets_the_sound() {
+    let deck = Deck::start("two-phones", Overrides::default());
+    deck.pair(PIXEL, "Pixel 9");
+    deck.pair(GALAXY, "Galaxy Tab");
+    deck.phones.play(PIXEL);
+    deck.state_when("the first phone plays", |s| s["status"]["active_device"] == PIXEL && s["source"] == "bluetooth");
+    deck.phones.play(GALAXY);
+    deck.state_when("the second phone takes over", |s| s["status"]["active_device"] == GALAXY);
+    assert!(deck.phones.asked().contains(&format!("{PIXEL} pause")), "{:?}", deck.phones.asked());
+}
+
+#[test]
+fn the_page_pauses_the_phone() {
+    let deck = Deck::start("media-keys", Overrides::default());
+    deck.pair(PIXEL, "Pixel 9");
+    deck.phones.play(PIXEL);
+    deck.state_when("the phone plays", |s| s["source"] == "bluetooth");
+    assert_eq!(status(deck.page_call("POST", "/api/media/pause").call()), NO_CONTENT);
+    deck.state_when("the stream stops", |s| s["source"] == "idle");
+    assert!(deck.phones.asked().contains(&format!("{PIXEL} pause")));
 }

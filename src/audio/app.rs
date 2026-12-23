@@ -72,6 +72,8 @@ pub struct App {
     pub links: Mutex<Vec<crate::audio::tv_link::Link>>,
     /// What the TV link remembers between events.
     pub link_state: crate::audio::tv_link::LinkState,
+    /// The HDMI ports and EDIDs the outputs learned (`hdmi.json`), once read.
+    pub hdmi_learned: Mutex<Option<std::collections::HashMap<String, crate::audio::hdmi::Learned>>>,
     /// The broker ("host:port") while connected.
     pub mqtt_broker: Mutex<Option<String>>,
 }
@@ -103,6 +105,7 @@ impl App {
             tv: std::sync::OnceLock::new(),
             links,
             link_state: Default::default(),
+            hdmi_learned: Mutex::new(None),
             mqtt_broker: Mutex::new(None),
         })
     }
