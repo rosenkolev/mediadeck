@@ -1,14 +1,15 @@
-//! Linked devices: MediaDeck HDMI-CEC gateways, found over MQTT (`peerlink/+`).
-//! The speaker owns its rules ("when playback starts, turn the receiver on"); the gateway
-//! only says what its devices can do and runs commands. TV remote keys and TV volume keys
-//! from a gateway control playback and the volume.
+//! The link between the sound and the TV: the sound owns its rules ("when playback starts,
+//! turn the receiver on"); each HDMI port says what its devices can do and runs commands.
+//! TV remote keys and TV volume keys from a port control playback and the volume. All in
+//! this program: the ports are reached through `TvPorts`.
 
 use crate::application::bluetooth::Command as PhoneCommand;
 use crate::audio::app::{App, Source};
-use crate::mqtt::peerlink::{Action, Command, Info, Reply, Role, Target};
-use rumqttc::{AsyncClient, QoS};
+use crate::mqtt::peerlink::{Action, Command, Devices, Event, Info, Reply, State, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,7 +77,7 @@ pub fn plays_on(app: &App, g: &Gateway) -> bool {
 /// board (System Audio with its address), or the TV does when there is no receiver. On
 /// another port only the receiver turns on, to the input set by hand.
 fn auto_rules(app: &App, link: &Link) -> Vec<Rule> {
-    let Some(g) = app.gateways.lock().unwrap().get(&link.gateway).cloned() else { return Vec::new() };
+    let Some(g) = gateway(app, &link.gateway) else { return Vec::new() };
     let has = |id: &str| g.devices.as_ref().is_some_and(|d| d.devices.iter().any(|x| x.id == id));
     let on = |device: &str| Target { device: device.into(), power: Some("on".into()), ..Default::default() };
     let targets = match (plays_on(app, &g), has("audio")) {
@@ -166,18 +167,40 @@ pub struct RemoteKeys {
     pub keys: Vec<String>,
 }
 
-/// What the speaker knows about one gateway.
+/// One HDMI port with TV control.
 #[derive(Clone, Debug, Serialize)]
 pub struct Gateway {
     pub info: Info,
     pub online: bool,
-    pub devices: Option<crate::mqtt::peerlink::Devices>,
-    pub state: Option<crate::mqtt::peerlink::State>,
-    /// Last command that failed, for the web UI.
+    pub devices: Option<Devices>,
+    pub state: Option<State>,
+    /// Last command that failed, for the web page.
     pub last_error: Option<String>,
 }
 
-pub type Gateways = BTreeMap<String, Gateway>;
+/// The HDMI ports with TV control.
+pub trait TvPorts: Send + Sync {
+    /// The running ports, by node.
+    fn ports(&self) -> Vec<Gateway>;
+    /// Run a command on the port with this node.
+    fn run(&self, node: &str, cmd: Command) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send>>;
+    /// Events of every port, with the port's node.
+    fn events(&self) -> tokio::sync::mpsc::UnboundedReceiver<(String, Event)>;
+}
+
+/// Last failed command by port, for the web page.
+static LAST_ERRORS: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+/// The ports, with the last error of each.
+pub fn gateways(app: &App) -> Vec<Gateway> {
+    let Some(tv) = app.tv.get() else { return Vec::new() };
+    let errors = LAST_ERRORS.lock().unwrap();
+    tv.ports().into_iter().map(|g| Gateway { last_error: errors.get(&g.info.node).cloned(), ..g }).collect()
+}
+
+fn gateway(app: &App, node: &str) -> Option<Gateway> {
+    gateways(app).into_iter().find(|g| g.info.node == node)
+}
 
 pub fn node(app: &App) -> String {
     format!("mediadeck_{}", &app.uid[..8])
@@ -205,149 +228,9 @@ fn phone_connected(app: &App) -> bool {
     app.bluetooth.phones().iter().any(|p| p.connected)
 }
 
-/// A command that waited this long (broker outage) is dropped by the gateway.
-const COMMAND_TTL_MS: u64 = 30_000;
-
-/// Machine id of the host from the system bus, shared by every container that mounts
-/// /run/dbus: a gateway on the same host leaves pairing to the speaker.
-async fn machine_id() -> String {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    if let Some(id) = ID.get() {
-        return id.clone();
-    }
-    // Some hosts let only root ask the bus daemon; every D-Bus peer (BlueZ too) answers with
-    // the same id.
-    let ask = |dest: &'static str, path: &'static str| async move {
-        let conn = zbus::Connection::system().await?;
-        let reply = conn.call_method(Some(dest), path, Some("org.freedesktop.DBus.Peer"), "GetMachineId", &()).await?;
-        reply.body().deserialize::<String>()
-    };
-    let id = match ask("org.freedesktop.DBus", "/org/freedesktop/DBus").await {
-        Ok(id) => id,
-        Err(_) => ask("org.bluez", "/").await.unwrap_or_default(),
-    };
-    if !id.is_empty() {
-        let _ = ID.set(id.clone());
-    }
-    id
-}
-
-/// After connecting: announce the speaker and look for gateways.
-pub async fn announce(app: &App, client: &AsyncClient, base: &str) {
-    let ip = crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default();
-    let info = Info {
-        host: machine_id().await,
-        app: "mediadeck".into(),
-        role: Role::Consumer,
-        node: node(app),
-        base: base.into(),
-        name: app.cfg().name.clone(),
-        version: crate::VERSION.into(),
-        peer_api: crate::mqtt::peerlink::PEER_API,
-        url: format!("http://{ip}:{}", app.cfg().web.port),
-    };
-    let text = serde_json::to_string(&info).unwrap_or_default();
-    let _ = client.publish(crate::mqtt::peerlink::discovery_topic(&info.node), QoS::AtLeastOnce, true, text).await;
-    let _ = client.subscribe(format!("{}/+", crate::mqtt::peerlink::DISCOVERY_ROOT), QoS::AtLeastOnce).await;
-}
-
-/// Messages on the peer channel. Returns false when the topic is not ours.
-pub fn on_publish(app: &Arc<App>, client: &AsyncClient, topic: &str, payload: &[u8]) -> bool {
-    if let Some(peer) = topic.strip_prefix(&format!("{}/", crate::mqtt::peerlink::DISCOVERY_ROOT)) {
-        on_info(app, client, peer, payload);
-        return true;
-    }
-    let found = {
-        let gateways = app.gateways.lock().unwrap();
-        gateways.values().find_map(|g| {
-            topic.strip_prefix(&format!("{}/", g.info.base)).map(|rest| (g.info.node.clone(), rest.to_string()))
-        })
-    };
-    let Some((gateway, rest)) = found else { return false };
-    let mut gateways = app.gateways.lock().unwrap();
-    let Some(g) = gateways.get_mut(&gateway) else { return true };
-    match rest.as_str() {
-        "availability" => {
-            let came_online = !g.online && payload == b"online";
-            g.online = payload == b"online";
-            if came_online {
-                drop(gateways);
-                report_volume(app, app.volume()); // its virtual audio system starts at a default
-                app.notify();
-                return true;
-            }
-        }
-        "devices" => g.devices = serde_json::from_slice(payload).ok(),
-        "state" => g.state = serde_json::from_slice(payload).ok(),
-        "event" => {
-            drop(gateways);
-            if let Ok(e) = serde_json::from_slice::<crate::mqtt::peerlink::Event>(payload) {
-                on_event(app, &gateway, &e);
-            }
-            return true;
-        }
-        _ if rest.starts_with("reply/") => {
-            if let Ok(r) = serde_json::from_slice::<Reply>(payload) {
-                g.last_error = (!r.ok).then(|| {
-                    let failed: Vec<String> = r
-                        .results
-                        .iter()
-                        .filter(|f| !f.ok)
-                        .map(|f| format!("{} {}: {}", f.device, f.field, f.message.clone().unwrap_or_default()))
-                        .collect();
-                    failed.join("; ")
-                });
-            }
-        }
-        _ => return true,
-    }
-    drop(gateways);
-    app.notify();
-    true
-}
-
-fn on_info(app: &App, client: &AsyncClient, peer: &str, payload: &[u8]) {
-    if payload.is_empty() {
-        app.gateways.lock().unwrap().remove(peer);
-        return app.notify();
-    }
-    let Ok(info) = serde_json::from_slice::<Info>(payload) else { return };
-    let own_base = app.mqtt.lock().unwrap().as_ref().map(|(_, b)| b.clone()).unwrap_or_default();
-    if info.role != Role::Gateway
-        || info.peer_api != crate::mqtt::peerlink::PEER_API
-        || info.node != peer
-        || !crate::mqtt::peerlink::safe_base(&info.base, &own_base)
-    {
-        return;
-    }
-    // Every time, also after a reconnect: a clean MQTT session forgets the subscriptions.
-    let topics: Vec<String> = ["availability", "devices", "state", "event"]
-        .iter()
-        .map(|t| format!("{}/{t}", info.base))
-        .chain(std::iter::once(crate::mqtt::peerlink::reply_topic(&info.base, &node(app))))
-        .collect();
-    {
-        let mut gateways = app.gateways.lock().unwrap();
-        match gateways.get_mut(peer) {
-            Some(g) => g.info = info, // keep the catalog and state it already sent
-            None => {
-                gateways
-                    .insert(peer.into(), Gateway { info, online: false, devices: None, state: None, last_error: None });
-            }
-        }
-    }
-    let client = client.clone();
-    tokio::spawn(async move {
-        for t in topics {
-            let _ = client.subscribe(t, QoS::AtLeastOnce).await;
-        }
-    });
-    app.notify();
-}
-
 /// Remote keys control playback; volume keys change the volume. Only while something plays
 /// or is paused: otherwise the TV keeps its keys for itself.
-fn on_event(app: &App, gateway: &str, e: &crate::mqtt::peerlink::Event) {
+fn on_event(app: &App, gateway: &str, e: &Event) {
     let (Some(device), Some(key)) = (&e.device, &e.key) else { return };
     if e.kind != "key" || e.origin.as_deref() == Some(&node(app)) {
         return;
@@ -387,6 +270,16 @@ fn on_event(app: &App, gateway: &str, e: &crate::mqtt::peerlink::Event) {
     app.bluetooth.send(PhoneCommand::Media(action.into()));
 }
 
+/// TV keys from the ports.
+pub async fn listen(app: Arc<App>) {
+    let Some(tv) = app.tv.get().cloned() else { return };
+    let mut events = tv.events();
+    report_volume(&app, app.volume()); // the ports' virtual audio systems start at a default
+    while let Some((node, event)) = events.recv().await {
+        on_event(&app, &node, &event);
+    }
+}
+
 /// Watches playback and phones; runs the rules of every link on each change.
 pub async fn run(app: Arc<App>) {
     let mut rx = app.changed.subscribe();
@@ -400,10 +293,8 @@ pub async fn run(app: Arc<App>) {
         if source != Source::Idle {
             last_source = source;
         }
-        let mut events = Vec::new();
         if playback != last_playback {
             PLAYBACK_CHANGES.fetch_add(1, Ordering::Relaxed);
-            events.push(("playback", serde_json::json!(playback)));
             if playback == "playing" {
                 fire(&app, "playing", Some(source));
             } else if last_playback == "playing" {
@@ -420,24 +311,6 @@ pub async fn run(app: Arc<App>) {
             last_volume = Some(volume);
             report_volume(&app, volume);
         }
-        publish_events(&app, events);
-    }
-}
-
-fn publish_events(app: &App, events: Vec<(&str, serde_json::Value)>) {
-    let Some((client, base)) = app.mqtt.lock().unwrap().clone() else { return };
-    for (kind, value) in events {
-        let e = crate::mqtt::peerlink::Event {
-            kind: kind.into(),
-            value: Some(value),
-            origin: Some(node(app)),
-            ..Default::default()
-        };
-        let (client, topic) = (client.clone(), format!("{base}/event"));
-        let text = serde_json::to_string(&e).unwrap_or_default();
-        tokio::spawn(async move {
-            let _ = client.publish(topic, QoS::AtLeastOnce, false, text).await;
-        });
     }
 }
 
@@ -449,7 +322,7 @@ pub fn report_volume(app: &Arc<App>, volume: u8) {
     for link in links(app) {
         if let Some(device) = link.volume_device().map(String::from) {
             // Only to a device the gateway has (a port without the virtual audio system has none).
-            let known = app.gateways.lock().unwrap().get(&link.gateway).and_then(|g| g.devices.clone());
+            let known = gateway(app, &link.gateway).and_then(|g| g.devices);
             if !known.is_some_and(|d| d.devices.iter().any(|x| x.id == device)) {
                 continue;
             }
@@ -499,14 +372,11 @@ fn id() -> String {
     )
 }
 
-/// Publish a command to a gateway, after `delay_secs` if playback did not change meanwhile
-/// (pause, play, pause again restarts the wait).
+/// Run a command on a port, after `delay_secs` if playback did not change meanwhile (pause,
+/// play, pause again restarts the wait).
 fn send(app: &Arc<App>, gateway: &str, cmd: Command, delay_secs: u64) {
-    let Some((client, _)) = app.mqtt.lock().unwrap().clone() else { return };
-    let Some(base) = app.gateways.lock().unwrap().get(gateway).map(|g| g.info.base.clone()) else {
-        return log::debug!("link {gateway}: gateway not found");
-    };
-    let changes = PLAYBACK_CHANGES.load(Ordering::Relaxed);
+    let Some(tv) = app.tv.get().cloned() else { return };
+    let (gateway, changes, app) = (gateway.to_string(), PLAYBACK_CHANGES.load(Ordering::Relaxed), app.clone());
     tokio::spawn(async move {
         if delay_secs > 0 {
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
@@ -514,17 +384,147 @@ fn send(app: &Arc<App>, gateway: &str, cmd: Command, delay_secs: u64) {
                 return;
             }
         }
-        // Queued while the broker was away: too late to turn the receiver on.
-        let mut cmd = cmd;
-        cmd.expires_ms = Some(crate::mqtt::peerlink::now_ms() + COMMAND_TTL_MS);
-        let text = serde_json::to_string(&cmd).unwrap_or_default();
-        let _ = client.publish(format!("{base}/cmd"), QoS::AtLeastOnce, false, text).await;
+        let wants_reply = cmd.reply;
+        let Some(reply) = tv.run(&gateway, cmd).await else {
+            return log::debug!("link {gateway}: port not found");
+        };
+        if wants_reply {
+            record(&gateway, &reply);
+            app.notify();
+        }
     });
+}
+
+/// Keep the failures of a reply for the web page.
+fn record(gateway: &str, reply: &Reply) {
+    let failed: Vec<String> = reply
+        .results
+        .iter()
+        .filter(|f| !f.ok)
+        .map(|f| format!("{} {}: {}", f.device, f.field, f.message.clone().unwrap_or_default()))
+        .collect();
+    let mut errors = LAST_ERRORS.lock().unwrap();
+    if failed.is_empty() {
+        errors.remove(gateway);
+    } else {
+        errors.insert(gateway.to_string(), failed.join("; "));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mqtt::peerlink::{Device, Role};
+    use std::sync::Mutex;
+
+    /// TV ports that keep the commands they get.
+    struct FakePorts {
+        devices: Vec<&'static str>,
+        commands: Mutex<Vec<(String, Command)>>,
+    }
+
+    impl TvPorts for FakePorts {
+        fn ports(&self) -> Vec<Gateway> {
+            let info = Info {
+                app: "mediadeck-tv".into(),
+                role: Role::Gateway,
+                node: "tv1".into(),
+                base: "mediadeck/tv1".into(),
+                name: "Living room".into(),
+                version: String::new(),
+                peer_api: crate::mqtt::peerlink::PEER_API,
+                url: String::new(),
+                host: String::new(),
+            };
+            let devices = self.devices.iter().map(|id| Device { id: id.to_string(), ..Default::default() }).collect();
+            vec![Gateway { info, online: true, devices: Some(Devices { devices }), state: None, last_error: None }]
+        }
+
+        fn run(&self, node: &str, cmd: Command) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send>> {
+            let reply = Reply::new(&cmd.id, None, Vec::new());
+            self.commands.lock().unwrap().push((node.to_string(), cmd));
+            Box::pin(async move { Some(reply) })
+        }
+
+        fn events(&self) -> tokio::sync::mpsc::UnboundedReceiver<(String, Event)> {
+            tokio::sync::mpsc::unbounded_channel().1
+        }
+    }
+
+    fn app_with(link: Link, devices: Vec<&'static str>) -> (Arc<App>, Arc<FakePorts>) {
+        let dir = std::env::temp_dir().join(format!("mediadeck-link-{}-{}", std::process::id(), id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::application::settings::in_memory(Default::default());
+        let bluetooth = Arc::new(crate::application::bluetooth::Bluetooth::new().0);
+        let privilege = crate::privilege::Privilege::Started { uid: 1000 };
+        let app = App::new(dir, settings, bluetooth, privilege);
+        *app.links.lock().unwrap() = vec![link];
+        let ports = Arc::new(FakePorts { devices, commands: Mutex::default() });
+        let _ = app.tv.set(ports.clone());
+        (app, ports)
+    }
+
+    async fn sent(ports: &FakePorts) -> Vec<(String, Command)> {
+        tokio::task::yield_now().await;
+        std::mem::take(&mut *ports.commands.lock().unwrap())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_tv_shows_the_volume() {
+        let link = Link { gateway: "tv1".into(), auto: true, ..Default::default() };
+        let (app, ports) = app_with(link, vec!["board_audio"]);
+        report_volume(&app, 40);
+        let commands = sent(&ports).await;
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].1.targets[0].volume, Some(crate::mqtt::peerlink::Volume::Level(40)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_volume_for_a_port_without_the_device() {
+        let link = Link { gateway: "tv1".into(), auto: true, ..Default::default() };
+        let (app, ports) = app_with(link, vec!["tv"]);
+        report_volume(&app, 40);
+        assert!(sent(&ports).await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tv_volume_keys_change_the_volume() {
+        let link = Link { gateway: "tv1".into(), volume_keys: Some("board_audio".into()), ..Default::default() };
+        let (app, _ports) = app_with(link, vec!["board_audio"]);
+        app.set_volume(50, true);
+        let key = |k: &str| Event {
+            kind: "key".into(),
+            device: Some("board_audio".into()),
+            key: Some(k.into()),
+            ..Default::default()
+        };
+        on_event(&app, "tv1", &key("volume_up"));
+        assert_eq!(app.volume(), 55);
+        on_event(&app, "tv1", &key("mute"));
+        assert_eq!(app.volume(), 0);
+        on_event(&app, "tv1", &key("mute"));
+        assert_eq!(app.volume(), 55);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rules_run_on_the_port_when_playback_starts() {
+        let rule = Rule {
+            when: "playing".into(),
+            source: any(),
+            delay_secs: 0,
+            action: Action::SessionStart,
+            session: Some("music".into()),
+            restore: None,
+            targets: vec![Target { device: "audio".into(), power: Some("on".into()), ..Default::default() }],
+        };
+        let link = Link { gateway: "tv1".into(), rules: vec![rule], ..Default::default() };
+        let (app, ports) = app_with(link, vec!["audio"]);
+        fire(&app, "playing", Some(Source::Bluetooth));
+        fire(&app, "idle", Some(Source::Bluetooth));
+        let commands = sent(&ports).await;
+        assert_eq!(commands.len(), 1);
+        assert_eq!((commands[0].0.as_str(), commands[0].1.action), ("tv1", Action::SessionStart));
+    }
 
     #[test]
     fn rule_config_round_trip() {
@@ -544,16 +544,5 @@ mod tests {
             r#"{"gateway":"g","rules":[{"when":"playing","action":"teleport"},{"when":"idle","action":"apply"}]}"#;
         let link: Link = serde_json::from_str(text).unwrap();
         assert_eq!(link.rules.len(), 1);
-    }
-
-    #[test]
-    fn gateway_base_topics() {
-        use crate::mqtt::peerlink::safe_base;
-        let own = "mediadeck/mediadeck_1";
-        assert!(safe_base("mediadeck/mediadeck_tv_1", own));
-        assert!(!safe_base("", own));
-        assert!(!safe_base("#", own));
-        assert!(!safe_base("mediadeck", own));
-        assert!(!safe_base("mediadeck/mediadeck_1/cmd", own));
     }
 }

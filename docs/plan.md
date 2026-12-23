@@ -162,6 +162,8 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 - One web server: the sound page at `/`, the TV page at `/tv`, one access check.
 - One problem list type, one clock, and one way to find the MQTT broker.
 - The sound handover rules (`domain/playback.rs`) as plain code with tests.
+- The link between the sound and the TV is direct calls through `TvPorts`, not MQTT
+  ([ADR 0002](adr/0002-tv-control-on-this-board-only.md)).
 - `tests/app.rs` runs the whole program without hardware and uses it through the web API.
 
 Still open:
@@ -170,8 +172,6 @@ Still open:
   offline message (last will) per connection, and Home Assistant shows each port as its own device
   with its own availability. One connection needs one availability for all of them: a change to the
   Home Assistant entities, best made together with the new page.
-- **The link between the sound and the TV over MQTT** (`mqtt/link.rs`). Inside one program it can be
-  direct calls, unless MediaDeck must still control a TV on another host (open question 3).
 - **`audio` and `cec` still share large state structs.** They split into handles with the audio
   groups (phase 1), when the sound part gets its new shape anyway.
 - **Fake BlueZ, ALSA and CEC adapters** for whole-app tests with phones and a TV.
@@ -291,5 +291,3 @@ reporting, so a video playing on the phone matches the speaker.
 
 1. Which OS and kernel does the ROCK 5B+ run? It decides whether its video is hardware-decoded.
 2. Do the old apps have other users? If not, phase 1 can skip the config import.
-3. Must MediaDeck still control a TV on another host over MQTT? If not, the link between the sound and
-   the TV becomes direct calls, and the peer protocol can go.

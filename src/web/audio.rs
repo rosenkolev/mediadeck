@@ -75,12 +75,12 @@ async fn put_config(State(app): State<Arc<App>>, Json(page): Json<AudioPage>) ->
 
 /// Linked gateways and the rules for them.
 async fn links(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
-    let gateways: Vec<crate::mqtt::link::Gateway> = app.gateways.lock().unwrap().values().cloned().collect();
+    let gateways = crate::audio::tv_link::gateways(&app);
     let gateways: Vec<serde_json::Value> = gateways
         .iter()
         .map(|g| {
             let mut v = serde_json::to_value(g).unwrap_or_default();
-            v["plays_on"] = crate::mqtt::link::plays_on(&app, g).into();
+            v["plays_on"] = crate::audio::tv_link::plays_on(&app, g).into();
             v
         })
         .collect();
@@ -88,17 +88,17 @@ async fn links(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "links": links, "gateways": gateways }))
 }
 
-async fn put_links(State(app): State<Arc<App>>, Json(links): Json<Vec<crate::mqtt::link::Link>>) -> StatusCode {
+async fn put_links(State(app): State<Arc<App>>, Json(links): Json<Vec<crate::audio::tv_link::Link>>) -> StatusCode {
     if links.iter().any(|l| !crate::mqtt::peerlink::valid_node(&l.gateway)) {
         return StatusCode::BAD_REQUEST;
     }
     let writer = app.clone();
-    if !tokio::task::spawn_blocking(move || crate::mqtt::link::save_links(&writer, links)).await.unwrap_or(false) {
+    if !tokio::task::spawn_blocking(move || crate::audio::tv_link::save_links(&writer, links)).await.unwrap_or(false) {
         return StatusCode::INTERNAL_SERVER_ERROR;
     }
     app.notify();
     // TV volume keys just turned on: the TV shows the speaker's level at once.
-    crate::mqtt::link::report_volume(&app, app.volume());
+    crate::audio::tv_link::report_volume(&app, app.volume());
     StatusCode::NO_CONTENT
 }
 

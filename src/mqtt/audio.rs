@@ -11,13 +11,12 @@ use std::time::Duration;
 pub async fn run(app: Arc<App>) {
     let configured = app.cfg().mqtt.clone();
     let Some(mqtt) = crate::mqtt::connection::broker(&configured, |p| app.set_problem(p)).await else { return };
-    let node = crate::mqtt::link::node(&app);
+    let node = crate::audio::tv_link::node(&app);
     let base = format!("mediadeck/{node}");
     let avail = format!("{base}/availability");
 
     let opts = crate::mqtt::connection::options(&node, &mqtt, &avail);
     let (client, mut events) = AsyncClient::new(opts, 64);
-    *app.mqtt.lock().unwrap() = Some((client.clone(), base.clone()));
 
     // Publish state on every change (debounced); re-announce entities when outputs change.
     {
@@ -64,13 +63,9 @@ pub async fn run(app: Arc<App>) {
                     let _ = client.subscribe(format!("{base}/cmd/#"), QoS::AtLeastOnce).await;
                     let _ = client.publish(&avail, QoS::AtLeastOnce, true, "online").await;
                     let _ = client.publish(format!("{base}/state"), QoS::AtMostOnce, true, state_json(&app)).await;
-                    crate::mqtt::link::announce(&app, &client, &base).await;
                 });
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
-                if crate::mqtt::link::on_publish(&app, &client, &p.topic, &p.payload) {
-                    continue;
-                }
                 let payload = String::from_utf8_lossy(&p.payload).trim().to_string();
                 let cmd = p.topic.strip_prefix(&format!("{base}/cmd/")).unwrap_or("");
                 if let Some(id) = cmd.strip_prefix("output_volume/") {
@@ -167,7 +162,7 @@ fn state_json(app: &App) -> String {
         "problems": problems,
         "volume": app.volume(),
         "source": app.output.current(),
-        "playback": crate::mqtt::link::playback(app),
+        "playback": crate::audio::tv_link::playback(app),
         "phone": phone,
         "track": track,
         "pairing": app.bluetooth.pairing_open(crate::audio::app::now()),

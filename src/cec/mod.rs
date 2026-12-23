@@ -5,3 +5,4 @@ pub mod command;
 pub mod gateway;
 pub mod session;
 pub mod sys;
+pub mod tv_ports;

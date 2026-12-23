@@ -48,8 +48,6 @@ pub struct App {
     pub changed: watch::Sender<u64>,
     /// Commands for one device run one at a time.
     device_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Machine id of the host, from D-Bus: tells which peers run on this host.
-    pub host_id: Mutex<String>,
     save_requested: Notify,
     /// One writer of the data files at a time (the saver task and the stop).
     flushing: Mutex<()>,
@@ -94,7 +92,6 @@ impl App {
             events: broadcast::channel(256).0,
             changed: watch::channel(0).0,
             device_locks: Mutex::new(HashMap::new()),
-            host_id: Mutex::new(String::new()),
             save_requested: Notify::new(),
             flushing: Mutex::new(()),
             mqtt: Mutex::new(None),
@@ -283,7 +280,7 @@ impl App {
             version: crate::VERSION.into(),
             peer_api: crate::mqtt::peerlink::PEER_API,
             url,
-            host: self.host_id.lock().unwrap().clone(),
+            host: String::new(),
         }
     }
 

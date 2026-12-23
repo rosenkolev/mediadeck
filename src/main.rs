@@ -82,7 +82,7 @@ fn main() {
         let audio = app.clone();
         tokio::spawn(on_change(bluetooth.watch(), move || audio.notify()));
         tokio::spawn(mqtt::audio::run(app.clone()));
-        tokio::spawn(mqtt::link::run(app.clone()));
+        tokio::spawn(audio::tv_link::run(app.clone()));
         tokio::spawn(checks::run(app.clone()));
         if settings.get().dlna.enabled {
             tokio::spawn(dlna::ssdp::run(app.clone()));
@@ -110,13 +110,16 @@ fn main() {
                 tokio::spawn(mqtt::cec::retire(gw.clone()));
             }
         }
+        if !gateways.is_empty() {
+            let _ = app.tv.set(std::sync::Arc::new(cec::tv_ports::LocalPorts(gateways.clone())));
+            tokio::spawn(audio::tv_link::listen(app.clone()));
+        }
         // Phone keys go to the first running HDMI port.
         if let Some(main) = gateways.first().cloned() {
             tokio::spawn(bluetooth::keys::run(main.clone(), bluetooth.clone()));
             tokio::spawn(cec::gateway::report_phones(main.clone(), bluetooth.subscribe()));
             let ports = gateways.clone();
             tokio::spawn(on_change(bluetooth.watch(), move || ports.iter().for_each(|gw| gw.notify())));
-            tokio::spawn(share_host_id(gateways.clone()));
         }
 
         let pages = web::Pages {
@@ -149,21 +152,6 @@ fn main() {
 async fn on_change(mut changes: tokio::sync::watch::Receiver<u64>, notify: impl Fn()) {
     while changes.changed().await.is_ok() {
         notify();
-    }
-}
-
-/// Tell every port the host's machine id, for the peers it announces itself to.
-async fn share_host_id(gateways: Vec<std::sync::Arc<cec::gateway::App>>) {
-    const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
-    loop {
-        if let Some(id) = infrastructure::host::machine_id().await {
-            for gw in &gateways {
-                *gw.host_id.lock().unwrap() = id.clone();
-                gw.notify();
-            }
-            return;
-        }
-        tokio::time::sleep(RETRY).await;
     }
 }
 

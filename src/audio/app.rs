@@ -76,11 +76,10 @@ pub struct App {
     parked: Mutex<Option<(u64, crate::audio::group::OutputGroup)>>,
     park_seq: AtomicU64,
     /// Gateways found on the peer channel (see `link`).
-    pub gateways: Mutex<crate::mqtt::link::Gateways>,
+    /// The HDMI ports with TV control, once they are found.
+    pub tv: std::sync::OnceLock<Arc<dyn crate::audio::tv_link::TvPorts>>,
     /// Linked gateways and their rules (see `link`).
-    pub links: Mutex<Vec<crate::mqtt::link::Link>>,
-    /// MQTT client and base topic, once connected.
-    pub mqtt: Mutex<Option<(rumqttc::AsyncClient, String)>>,
+    pub links: Mutex<Vec<crate::audio::tv_link::Link>>,
     /// The broker ("host:port") while connected.
     pub mqtt_broker: Mutex<Option<String>>,
 }
@@ -94,7 +93,7 @@ impl App {
     ) -> Arc<App> {
         let (changed, _) = watch::channel(0);
         let uid = load_uid(&data_dir);
-        let links = Mutex::new(crate::mqtt::link::load_links(&data_dir));
+        let links = Mutex::new(crate::audio::tv_link::load_links(&data_dir));
         Arc::new(App {
             data_dir,
             uid,
@@ -112,9 +111,8 @@ impl App {
             check_now: tokio::sync::Notify::new(),
             parked: Mutex::new(None),
             park_seq: AtomicU64::new(0),
-            gateways: Mutex::new(Default::default()),
+            tv: std::sync::OnceLock::new(),
             links,
-            mqtt: Mutex::new(None),
             mqtt_broker: Mutex::new(None),
         })
     }
@@ -301,7 +299,7 @@ impl App {
         let cfg = self.cfg();
         serde_json::json!({
             "name": cfg.name,
-            "playback": crate::mqtt::link::playback(self),
+            "playback": crate::audio::tv_link::playback(self),
             "volume": self.volume(),
             "source": self.output.current(),
             "pairing_secs_left": self.bluetooth.pairing_secs_left(now()),
