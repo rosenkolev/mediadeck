@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<!-- MediaDeck: one page for the sound and the TV. Sound calls are under api/, TV calls under
+     tv/api/ and each HDMI port's under tv/cecN/api/. Paths are relative: Home Assistant ingress
+     adds a prefix. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MediaDeck</title>
+<style>
+  :root { color-scheme: light dark;
+    --bg: #f4f5f7; --card: #fff; --text: #1c2024; --muted: #60646c; --line: #e4e5e9; --soft: #eff0f3; --accent: #0d74ce; --accent-soft: #e6f1fd; --on-accent: #fff; --ok: #218358; --ok-soft: #e3f5ec; --warn: #ab6400; --warn-soft: #fff6dc; --shadow: 0 1px 2px rgba(16,24,40,.05); }
+  @media (prefers-color-scheme: dark) { :root {
+    --bg: #0f1012; --card: #18191b; --text: #edeef0; --muted: #a0a3a9; --line: #2b2e33; --soft: #222428; --accent: #70b8ff; --accent-soft: #12263b; --on-accent: #08182a; --ok: #3dd68c; --ok-soft: #0f2a1d; --warn: #ffca16; --warn-soft: #2b2306; --shadow: none; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
+  h1 { font-size: 24px; line-height: 1.25; margin: 0; letter-spacing: -.01em; }
+  h2 { font-size: 16px; margin: 0; }
+  h3 { font-size: 12px; margin: 0 0 8px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+  p { margin: 0 0 10px; }
+  small { display: block; font-size: 13px; color: var(--muted); }
+  code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--soft); padding: 1px 6px; border-radius: 5px; overflow-wrap: anywhere; }
+  a { color: var(--accent); }
+  .muted { color: var(--muted); }
+  .grow { flex: 1 1 0; min-width: 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  [hidden] { display: none !important; }
+
+  /* shell: sidebar on wide screens, bottom tab bar on phones */
+  .shell { display: grid; grid-template-columns: 232px minmax(0, 1fr); max-width: 1080px; margin: 0 auto; min-height: 100vh; }
+  .side { position: sticky; top: 0; height: 100vh; padding: 20px 14px; border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 18px; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 0 4px; }
+  .brand .name { display: flex; align-items: baseline; gap: 7px; }
+  .brand b { font-size: 19px; line-height: 1.2; font-weight: 750; letter-spacing: -.02em; } .brand b span { color: var(--accent); }
+  .brand small { font-size: 12px; line-height: 1.35; }
+  .logo { flex: none; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 10px; background: var(--accent); color: var(--on-accent); }
+  nav.menu { display: flex; flex-direction: column; gap: 2px; }
+  nav.menu button { position: relative; display: flex; align-items: center; gap: 12px; width: 100%; border: 0; background: none; padding: 9px 12px; border-radius: 8px; color: var(--muted); font-weight: 500; text-align: left; }
+  nav.menu button:hover { background: var(--soft); color: var(--text); }
+  nav.menu button[aria-current=page] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  nav.menu .live { margin-left: auto; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  nav.menu .live.warn { background: var(--warn); }
+  main { padding: 28px 32px 120px; min-width: 0; }
+  .page { max-width: 720px; }
+  .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+  .page-head p { margin: 4px 0 0; }
+
+  /* cards and lists */
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin: 0 0 10px; box-shadow: var(--shadow); }
+  .card > .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 14px; }
+  .card.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); background: var(--warn-soft); }
+  .card.warn small { color: var(--text); }
+  .item { display: flex; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .list .item:first-of-type { border-top: 0; padding-top: 4px; }
+  .item > .grow { flex-basis: 180px; }
+  .av { flex: none; width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; background: var(--soft); color: var(--muted); }
+  .badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; font-weight: 500; padding: 1px 9px; border-radius: 99px; background: var(--soft); color: var(--muted); white-space: nowrap; }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+  .chip { font-size: 12px; padding: 1px 8px; border-radius: 99px; background: var(--soft); color: var(--muted); }
+  .dot { display: inline-block; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .dot.bad { background: var(--muted); } .dot.warn { background: var(--warn); }
+  .note { padding: 10px 12px; border-radius: 10px; background: var(--soft); color: var(--muted); font-size: 14px; margin-bottom: 8px; }
+  .note.live { background: var(--accent-soft); color: var(--text); }
+  .prob + .prob { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+
+  /* controls */
+  button, select, input { font: inherit; color: inherit; }
+  button { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 12px; cursor: pointer; font-weight: 500; }
+  button:hover:not(:disabled) { background: var(--soft); }
+  button:disabled { opacity: .4; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+  button.ghost { background: none; border-color: transparent; }
+  button.icon { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; padding: 0; }
+  select, input[type=text], input[type=number], input[type=password] { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; min-height: 32px; }
+  select { padding-right: 6px; }
+  :is(button, select, input, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  input[type=range] { accent-color: var(--accent); margin: 0; min-width: 90px; height: 22px; cursor: pointer; }
+  .num { width: 30px; text-align: right; font-variant-numeric: tabular-nums; }
+  .switch { display: flex; gap: 12px; align-items: flex-start; padding: 5px 0; cursor: pointer; }
+  .switch small { margin-top: 0; line-height: 1.4; }
+  .switch input { appearance: none; flex: none; width: 38px; height: 22px; padding: 0; margin: 1px 0 0; border-radius: 11px; background: var(--line); border: 0; position: relative; cursor: pointer; transition: background .15s; }
+  .switch input::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: left .15s; }
+  .switch input:checked { background: var(--accent); }
+  .switch input:checked::after { left: 19px; }
+  .switch.bare { padding: 0; }
+  .form { display: grid; grid-template-columns: minmax(140px, 170px) 1fr; gap: 6px 14px; align-items: start; }
+  .form > label { padding-top: 5px; font-weight: 500; }
+  .form input, .form select { width: 100%; max-width: 340px; }
+  .form input[type=number] { max-width: 110px; }
+  .form .switch input { width: 38px; max-width: none; }
+  .form small { margin-top: 2px; line-height: 1.4; }
+  .toggles { margin-top: 14px; padding-top: 6px; border-top: 1px solid var(--line); }
+  .sub { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 10px; }
+  .sw-gap { flex: none; width: 38px; }
+  .nest { margin-top: 6px; border-left: 2px solid var(--line); padding-left: 12px; }
+  .dev-row { display: flex; align-items: center; gap: 10px; padding: 4px 0; } .dev-row button { padding: 2px 9px; font-size: 13px; }
+
+  /* segmented tabs */
+  .seg { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 10px; background: var(--soft); margin-bottom: 16px; }
+  .seg button { display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; border-radius: 8px; padding: 5px 12px; color: var(--muted); }
+  .seg button:hover:not(:disabled) { background: none; color: var(--text); }
+  .seg button[aria-selected=true] { background: var(--card); color: var(--text); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.12); }
+
+  /* now playing */
+  .kicker { text-transform: uppercase; letter-spacing: .06em; font-size: 11px; font-weight: 600; }
+  .track { font-size: 20px; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
+  .transport { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+  .transport button { width: 42px; height: 42px; border-radius: 50%; }
+  .transport button.main { width: 54px; height: 54px; background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  .transport button.main:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+  .volume-row { display: flex; align-items: center; gap: 12px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--muted); }
+  .volume-row input { flex: 1; } .volume-row .num { color: var(--text); }
+
+  /* setup problems, group levels, TV and receiver */
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 10px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); font: 12.5px/1.5 ui-monospace, monospace; }
+  .levels .vol { display: grid; grid-template-columns: minmax(120px, 180px) 1fr 30px; gap: 12px; align-items: center; }
+  .levels .vol + .vol { margin-top: 10px; }
+  .devs { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; margin-top: 12px; }
+  .dev { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+  .dev .top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .dev .row { margin-top: 8px; gap: 6px; } .dev .row button, .dev select { padding: 3px 9px; min-height: 30px; font-size: 13px; }
+  .pw { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 32px; height: 32px; padding: 0; border-radius: 50%; color: var(--muted); }
+  .pw.on { color: var(--ok); border-color: var(--ok); background: var(--ok-soft); }
+
+  /* accordions: outputs and groups */
+  details.out { padding: 0; }
+  details.out > summary { display: flex; align-items: center; gap: 10px; padding: 10px 14px; cursor: pointer; list-style: none; border-radius: 14px; }
+  details.out > summary::-webkit-details-marker { display: none; }
+  details > summary:hover .chevron { color: var(--text); }
+  details.out > .body { padding: 0 14px 12px; }
+  details.out > .body > :first-child { padding-top: 10px; border-top: 1px solid var(--line); }
+  .chevron { color: var(--muted); transition: transform .15s; display: inline-flex; }
+  details[open] > summary .chevron { transform: rotate(90deg); }
+  details.card:not(.out) > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; }
+  details.card:not(.out) > summary::-webkit-details-marker { display: none; }
+
+  /* system */
+  dl { display: grid; grid-template-columns: minmax(130px, 170px) 1fr; gap: 6px 14px; margin: 14px 0 0; }
+  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+  #log { max-height: 220px; overflow: auto; font: 12px/1.6 ui-monospace, monospace; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere; }
+
+  .save-row { display: flex; align-items: center; gap: 12px; margin: 4px 0 14px; }
+
+  dialog { width: min(420px, calc(100vw - 32px)); background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+  dialog::backdrop { background: rgba(0,0,0,.45); }
+  dialog input[type=text] { width: 100%; margin-top: 4px; }
+  dialog fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 0; margin: 4px 0 0; }
+  .choice { display: flex; gap: 10px; align-items: center; padding: 9px 12px; cursor: pointer; } .choice + .choice { border-top: 1px solid var(--line); }
+  .choice input { width: 16px; height: 16px; accent-color: var(--accent); }
+
+  @media (max-width: 760px) {
+    .shell { display: block; }
+    .side { position: static; height: auto; border: 0; padding: 14px 16px 0; }
+    nav.menu { position: fixed; z-index: 5; left: 0; right: 0; bottom: 0; flex-direction: row; gap: 0; background: var(--card); border-top: 1px solid var(--line); padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
+    nav.menu button { flex: 1; flex-direction: column; gap: 2px; padding: 5px 2px; font-size: 11px; text-align: center; }
+    nav.menu button[aria-current=page] { background: none; }
+    nav.menu .live { position: absolute; top: 4px; left: calc(50% + 8px); }
+    main { padding: 16px 16px 150px; }
+  }
+  @media (max-width: 520px) {
+    .form, dl { grid-template-columns: 1fr; gap: 4px 0; } .form > label { padding-top: 8px; }
+    .levels .vol { grid-template-columns: 1fr 30px; } .levels .vol > :first-child { grid-column: span 2; }
+    .card { padding: 14px; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="side"><div class="brand" id="brand"></div><nav class="menu" id="nav" aria-label="Sections"></nav></aside>
+  <main><div class="page" id="app"><p class="muted">Loading…</p></div></main>
+</div>
+<dialog id="dlg" aria-labelledby="dlgTitle"></dialog>
+<script>
+"use strict";
+{
+const SOUND_POLL_MS = 1500, TV_POLL_MS = 5000, CHECK_WAIT_MS = 2500, SAVED_MS = 4000, EVENT_BURST_MS = 300, LOG_LINES = 200;
+const NAME_CHARS = 40, MIN_GROUP_OUTPUTS = 2, MAX_VOLUME = 100;
+const KINDS = { tv: "TV", audio_system: "Receiver", playback: "Player", recorder: "Recorder", tuner: "Tuner" };
+const QUALITIES = [[35, "Wi-Fi friendly (bitpool 35)"], [45, "Balanced (45)"], [53, "Max quality (53)"]];
+const DEVICE_TYPES = [["playback", "Player"], ["recorder", "Recorder"], ["tuner", "Tuner"]];
+// Not a TV or receiver: the bus itself, and the board's own sound system.
+const HIDDEN_DEVICES = ["bus", "board_audio"];
+// Rules an earlier page wrote for "Turn on and switch to this board"; rules edited by hand stay.
+const managed = (r) => ["idle", "phone_connected", "phone_disconnected"].includes(r.when) || (r.when === "playing" && (r.source || "any") === "any");
+const KEEP = Symbol("keep the page as it is");
+
+let S = null;          // the sound state (api/state)
+let found = [];        // the sound cards of the board (api/outputs)
+let tv = null;         // TV control (tv/api/ports); null without an HDMI-CEC adapter
+const port = {};       // by port id (cecN): { snap, cfg }
+let phones = [];       // paired phones, with their keyboard flag (tv/api/phones)
+let linkData = { links: [], gateways: [] };
+// The settings as the board uses them (V) and the forms until Save (D), by part:
+// "a" the sound, "b" the board's TV settings, "p:cecN" an HDMI port, "l:node" a port's link.
+let V = {}, D = {};
+const ui = { section: "home", tab: "", open: {}, wantPort: "", saved: "", msg: "", login: false, offline: false, dragging: false, pending: false, shown: "", log: [] };
+
+const $ = (id) => document.getElementById(id);
+const esc = (t) => String(t ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const clone = (x) => JSON.parse(JSON.stringify(x ?? null));
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// --- the API. WEB_PASSWORD is asked once and kept in this browser only.
+const token = () => { try { return localStorage.getItem("token") || ""; } catch (e) { return ""; } };
+async function call(path, options = {}) {
+  const auth = token() ? { Authorization: "Bearer " + encodeURIComponent(token()) } : {};
+  const r = await fetch(path, { ...options, headers: { "Content-Type": "application/json", "X-Web-UI": "1", ...auth } });
+  if (r.status === 401) { ui.login = true; draw(); throw new Error("password required"); }
+  const json = r.headers.get("content-type")?.includes("json") ? await r.json() : null;
+  if (!r.ok) throw new Error(json?.error || r.statusText);
+  return json;
+}
+const send = (path, body, method = "POST") => call(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+const fail = (e) => { ui.msg = e.message; draw(); };
+
+// --- the forms. A field names its part and the path in it: "a|outputs.0.name".
+const read = (obj, path) => path.split(".").reduce((o, k) => o?.[k], obj);
+function write(obj, path, value) { const keys = path.split("."), last = keys.pop(); keys.reduce((o, k) => o[k], obj)[last] = value; }
+// A part keeps its form while it has changes; else the form follows the board.
+function loaded(part, value) { if (!(part in D) || same(D[part], V[part])) D[part] = clone(value); V[part] = value; }
+const changed = (part) => !same(V[part], D[part]);
+const dirty = () => Object.keys(V).some(changed);
+
+// --- icons
+const I = (p, fill, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="${fill ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
+const ICON = { home: I('<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>'), phone: I('<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>'),
+  speaker: I('<rect x="5" y="2" width="14" height="20" rx="2.5"/><circle cx="12" cy="14" r="3.5"/><path d="M12 6.5h.01"/>'), groups: I('<path d="m12 3 9 4.5-9 4.5-9-4.5z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 16.5 9 4.5 9-4.5"/>'),
+  settings: I('<path d="M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="17" cy="18" r="2"/>'), system: I('<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
+  tv: I('<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>'), x: I('<path d="M6 6l12 12M18 6 6 18"/>', 0, 16),
+  vol: I('<path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/>'), chevron: I('<path d="m9 6 6 6-6 6"/>'), plug: I('<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0zM12 18v4"/>') };
+const T = { play: I('<path d="M7 4v16l13-8z"/>', 1), pause: I('<path d="M6 4h4v16H6zM14 4h4v16h-4z"/>', 1), prev: I('<path d="M5 5v14"/><path d="M19 5 8 12l11 7z"/>', 1), next: I('<path d="M19 5v14"/><path d="M5 5l11 7-11 7z"/>', 1) };
+const POWER = I('<path d="M12 3v8"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>', 0, 15);
+
+// --- building blocks. Labels and hints are this page's own text; values from the board are escaped.
+const fid = (f) => "f-" + f.replace(/[^\w-]/g, "_");
+const val = (f) => { const [part, path] = f.split("|"); return read(D[part], path); };
+const check = (f, label) => `<input type="checkbox" role="switch" id="${fid(f)}" data-f="${esc(f)}" aria-label="${esc(label)}" ${val(f) ? "checked" : ""}>`;
+const toggle = (f, label, hint) => `<label class="switch">${check(f, label)}<span>${label}${hint ? `<small>${hint}</small>` : ""}</span></label>`;
+function options(list, value) {
+  const all = value == null || value === "" || list.some(([v]) => String(v) === String(value)) ? list : [...list, [value, value]];
+  return all.map(([v, t]) => `<option value="${esc(v)}" ${String(v) === String(value) ? "selected" : ""}>${esc(t)}</option>`).join("");
+}
+const line = (f, label, body, hint) => `<label for="${fid(f)}">${label}</label><div>${body}${hint ? `<small>${hint}</small>` : ""}</div>`;
+const pick = (f, label, list, hint, number) => line(f, label, `<select id="${fid(f)}" data-f="${esc(f)}" ${number ? "data-num" : ""}>${options(list, val(f))}</select>`, hint);
+const field = (f, label, hint) => line(f, label, `<input type="text" id="${fid(f)}" data-f="${esc(f)}" value="${esc(val(f))}" maxlength="${NAME_CHARS}" autocomplete="off">`, hint);
+const num = (f, label, min, max, hint, step = 1) => line(f, label, `<input type="number" id="${fid(f)}" data-f="${esc(f)}" value="${esc(val(f))}" min="${min}" max="${max}" step="${step}">`, hint);
+const form = (...rows) => `<div class="form">${rows.join("")}</div>`;
+const sub = (title, body) => `<div class="sub"><h3>${title}</h3>${body}</div>`;
+function btn(action, text, { a = "", b = "", c = "", off = false, label = "", cls = "" } = {}) {
+  return `<button type="button" class="${cls}" id="${fid(["b", action, a, b, c].join("|"))}" data-do="${action}" data-a="${esc(a)}" data-b="${esc(b)}" data-c="${esc(c)}" ${off ? "disabled" : ""} ${label ? `aria-label="${esc(label)}" title="${esc(label)}"` : ""}>${text}</button>`;
+}
+const item = (icon, title, detail, right = "") => `<div class="item"><div class="av">${icon}</div><div class="grow"><b>${title}</b><small>${detail}</small></div>${right}</div>`;
+const card = (title, body, right = "", cls = "") => `<section class="card ${cls}">${title ? `<div class="head"><h2>${title}</h2>${right}</div>` : ""}${body}</section>`;
+const pill = (t, kind = "") => `<span class="badge ${kind}">${t}</span>`;
+const slider = (id, data, value, label) => `<input type="range" min="0" max="${MAX_VOLUME}" id="${fid(id)}" ${data} value="${value}" aria-label="${esc(label)}"><span class="num">${value}</span>`;
+const panel = (key, open, icon, title, about, right, body) => `<details class="card out" data-open="${esc(key)}" ${open ? "open" : ""}><summary><span class="chevron">${ICON.chevron}</span><div class="av">${icon}</div><div class="grow"><b>${title}</b><small>${about}</small></div>${right}</summary><div class="body">${body}</div></details>`;
+
+// --- players and HDMI ports
+const outputName = (device) => S.outputs.find((o) => o.device === device)?.name || device;
+// Phones' music has play and pause; a DLNA stream counts as playing until it is paused.
+const playing = (p) => (p.source === "bluetooth" ? p.id === S.phones_play_on && S.playback === "playing" : p.source === "network" && p.network?.state !== "PAUSED_PLAYBACK");
+const portIds = () => (tv?.ports || []).map((p) => p.id);
+const portInfo = (id) => tv?.ports.find((p) => p.id === id);
+const cecOn = (id) => portInfo(id)?.enabled && portInfo(id)?.started;
+// The HDMI port an output plays on: the one whose address the output learned from its receiver or TV.
+function portOf(device) {
+  const address = S.outputs.find((o) => o.device === device)?.hdmi_address;
+  return address ? portIds().find((id) => port[id]?.snap?.state?.bus?.physical_address === address) : undefined;
+}
+const unmatched = () => portIds().filter((id) => !D.a.outputs.some((o) => portOf(o.device) === id));
+function problems(level) {
+  const all = [...(S.problems || []), ...portIds().flatMap((id) => port[id]?.snap?.problems || [])];
+  const unique = all.filter((p, i) => all.findIndex((x) => x.id === p.id && x.title === p.title) === i);
+  return unique.filter((p) => (level === "info" ? p.level === "info" : p.level !== "info"));
+}
+
+// ===== Home
+function setupLine() {
+  const p = problems()[0];
+  return p ? `<div class="card warn row"><span class="grow"><b>${esc(p.title)}</b></span>${btn("nav", "Open System", { a: "system" })}</div>` : "";
+}
+
+function home() {
+  const all = S.players;
+  if (!all.length) return setupLine() + card("Now playing", `<div class="note">No output is on. Turn one on in Outputs.</div>${otherPorts()}`);
+  const p = all.find((x) => x.id === ui.tab) || all.find((x) => x.id === S.phones_play_on) || all[0];
+  const tabs = all.length < 2 ? "" : `<div class="seg" role="tablist" aria-label="Playing on">${all.map((x) => `<button type="button" role="tab" id="${fid("t|" + x.id)}" data-do="tab" data-a="${esc(x.id)}" aria-selected="${x.id === p.id}">${playing(x) ? '<span class="dot" aria-label="playing"></span>' : ""}${esc(x.name)}</button>`).join("")}</div>`;
+  const [title, by, chips] = nowPlaying(p);
+  // Play, pause and skip go to the phone; a DLNA stream is controlled in the app that plays it.
+  const phone = p.id === S.phones_play_on && p.source !== "network" && S.status.devices.some((d) => d.connected), on = playing(p);
+  const media = (action, icon, label, cls = "icon") => btn("media", icon, { a: action, off: !phone, label, cls });
+  const hint = p.source === "network" ? `<small style="margin-top:8px">Pause and skip it in the app that plays.</small>` : "";
+  return setupLine() + card("", `${tabs}<div><small class="kicker">Now playing on ${esc(p.name)}</small><div class="track">${esc(title)}</div><div class="muted">${esc(by)}</div>
+    ${chips.length ? `<div class="row" style="margin-top:8px;gap:6px">${chips.map((c) => `<span class="chip">${esc(c)}</span>`).join("")}</div>` : ""}
+    <div class="transport">${media("previous", T.prev, "Previous")}${media(on ? "pause" : "play", on ? T.pause : T.play, on ? "Pause" : "Play", "icon main")}${media("next", T.next, "Next")}</div>${hint}</div>
+    <div class="volume-row">${ICON.vol}${slider("v|" + p.id, `data-player="${esc(p.id)}"`, p.volume ?? 0, "Volume of " + p.name)}</div>${tvOf(p)}`);
+}
+
+function nowPlaying(p) {
+  const st = S.status, s = p.stream;
+  const chips = s ? [s.codec, `${s.sample_rate / 1000} kHz`, `${s.channels} ch`, s.bitpool ? `bitpool ${s.bitpool}` : ""].filter(Boolean) : [];
+  if (p.source === "bluetooth") {
+    const phone = st.devices.find((d) => d.address === st.active_device)?.name || "Phone", t = st.track || {};
+    return [t.title || phone, [t.artist, t.album].filter(Boolean).join(" — "), [phone, ...chips]];
+  }
+  if (p.source === "network") return [p.network?.title || "DLNA", "Home Assistant or a DLNA app", chips];
+  return ["Nothing playing", "Play from a phone, Home Assistant or a DLNA app", []];
+}
+
+// The TV and receiver on the player's HDMI ports, then those on ports no player plays on.
+function tvOf(p) {
+  const mine = [...new Set(p.outputs.map(portOf).filter(Boolean))].filter(cecOn);
+  return mine.map(cecControls).join("") + otherPorts();
+}
+function otherPorts() {
+  const used = new Set(S.players.flatMap((p) => p.outputs.map(portOf)));
+  return portIds().filter((id) => cecOn(id) && !used.has(id)).map((id) => `<div class="sub" style="margin-top:14px"><h3>HDMI ${portInfo(id).hdmi}</h3>${cecControls(id)}</div>`).join("");
+}
+function cecControls(id) {
+  const snap = port[id]?.snap, n = portInfo(id).hdmi;
+  const list = (snap?.devices || []).filter((d) => !HIDDEN_DEVICES.includes(d.id));
+  if (!list.length) return `<small style="margin-top:8px">No TV or receiver found on HDMI ${n}. They show up when the TV is connected and on.</small>`;
+  const sources = snap.devices.find((d) => d.id === "bus")?.capabilities?.source?.options || [];
+  const current = snap.state.bus.source;
+  const input = !sources.length ? "" : `<label class="muted" for="${fid("in|" + id)}" style="font-size:13px">Input</label><select id="${fid("in|" + id)}" data-cmd="${esc(id)}" data-device="bus" data-field="source">${current ? "" : "<option selected disabled>Unknown</option>"}${options(sources.map((o) => [o.id, o.name]), current)}</select>`;
+  // The input belongs to the whole port: on the TV, or on the receiver without one.
+  const holder = list.find((d) => d.kind === "tv") || list.find((d) => d.kind === "audio_system") || list[0];
+  return `<div class="devs">${list.map((d) => device(id, d, d === holder ? input : "")).join("")}</div>`;
+}
+function device(id, d, input) {
+  const c = d.capabilities || {}, s = port[id].snap.state.devices[d.id] || {}, on = s.power === "on", off = !!s.power && !on;
+  const power = s.power ? (on ? "On" : "Standby") : "";
+  const status = s.online === false ? "Offline" : [power, s.volume != null ? `Volume ${s.volume}${s.muted ? ", muted" : ""}` : ""].filter(Boolean).join(", ") || KINDS[d.kind] || "Device";
+  const pw = !c.power ? "" : `<button type="button" class="pw ${on ? "on" : ""}" id="${fid(["pw", id, d.id].join("|"))}" data-do="power" data-a="${esc(id)}" data-b="${esc(d.id)}" aria-label="Turn ${esc(d.name)} ${on ? "off" : "on"}" title="Turn ${on ? "off" : "on"}">${POWER}</button>`;
+  const vol = (step, text, label) => btn("vol", text, { a: id, b: d.id, c: step, off, label });
+  const volume = !c.volume ? "" : vol("down", "&minus;", "Volume down") + vol("up", "+", "Volume up") + vol(s.muted ? "unmute" : "mute", s.muted ? "Unmute" : "Mute");
+  const from = !c.audio_input ? "" : `<label class="muted" for="${fid(["ai", id, d.id].join("|"))}" style="font-size:13px">from</label><select id="${fid(["ai", id, d.id].join("|"))}" data-cmd="${esc(id)}" data-device="${esc(d.id)}" data-field="audio_input" ${off ? "disabled" : ""}>${s.audio_input ? "" : "<option selected disabled>Choose</option>"}${options(c.audio_input.options.map((o) => [o.id, o.name]), s.audio_input)}</select>`;
+  const controls = input + volume + from;
+  return `<div class="dev"><div class="top"><span><b>${esc(d.name)}</b> <span class="muted" style="font-size:13px">· ${esc(status)}</span></span>${pw}</div>${controls ? `<div class="row">${controls}</div>` : ""}</div>`;
+}
+
+// ===== Phones
+function phonesSection() {
+  const st = S.status, open = S.pairing_secs_left > 0;
+  const banner = `<div class="note ${open ? "live" : ""}">${open ? `Visible as <b>${esc(S.name)}</b> for ${S.pairing_secs_left} s. Pick it in the phone's Bluetooth settings.` : "Hidden. Paired phones can still connect."}</div>`;
+  const list = st.devices.map(phoneRow).join("") || `<p class="muted" style="margin:0">No paired phones yet.</p>`;
+  const playOn = S.players.length < 2 ? "" : `<label for="phonesOn">Phones play on</label><div><select id="phonesOn">${options(S.players.map((p) => [p.id, p.name]), S.phones_play_on)}</select><small>Music from a phone that plays now moves there.</small></div>`;
+  const keys = !tv || !V.b ? "" : `<label for="keys">Phone keys control</label><div><select id="keys">${options(keyOptions(), V.b.hid.enabled ? V.b.hid.target : "off")}</select><small>With a Bluetooth keyboard app on the phone, its arrow, OK and volume keys work as a TV remote. Volume keys go to the receiver, or to the TV without one.</small></div>`;
+  return `<div class="list card">${banner}${list}</div>` + (playOn || keys ? card("Playback and remote", form(playOn, keys)) : "");
+}
+function phoneRow(d) {
+  const st = S.status, kb = phones.find((p) => p.address === d.address.toLowerCase());
+  const keyboard = !kb ? "" : kb.keyboard ? " · keyboard" : " · no keyboard: forget it on the phone and pair again from the keyboard app";
+  const active = d.connected && S.source === "bluetooth" && st.active_device === d.address;
+  const right = `<div class="row">${d.connected ? pill(active ? "playing" : "connected", "ok") : ""}${d.connected && !active ? btn("phone", "Play from here", { a: d.address, b: "play" }) : ""}
+    ${btn("phone", d.connected ? "Disconnect" : "Connect", { a: d.address, b: d.connected ? "disconnect" : "connect" })}${btn("phone", ICON.x, { a: d.address, b: "remove", label: "Remove " + (d.name || d.address), cls: "icon ghost" })}</div>`;
+  return item(ICON.phone, esc(d.name || d.address), esc(d.address + keyboard), right);
+}
+function keyOptions() {
+  const n = tv.keys_port, p = tv.ports.find((x) => x.hdmi === n);
+  return [["tv", `${p?.tv || "TV"} (HDMI ${n})`], ["source", `Current input on HDMI ${n}`], ["off", "Nothing"]];
+}
+
+// ===== Outputs
+function outputsSection() {
+  return D.a.outputs.map(outputPanel).join("") + unmatched().map(portPanel).join("")
+    + card("All outputs", toggle("a|keep_hdmi_on", "Force keep HDMI ON", "For receivers that drop HDMI in standby or on input change. Changes the host's HDMI port settings until reboot or turned off; turn off before rewiring.")
+      + toggle("a|restore_default_volumes", "Reset volumes to their defaults", "When playback starts after 5 minutes of silence. Groups too.")) + saveRow();
+}
+function outputPanel(o, i) {
+  const f = (k) => `a|outputs.${i}.${k}`, pid = portOf(o.device), sound = found.find((x) => x.id === o.device);
+  const n = pid && portInfo(pid).hdmi, hdmi = !!n || !!sound?.hdmi;
+  const about = [esc(o.device), n ? `HDMI ${n}` : "", pid && D["p:" + pid]?.cec.enabled ? "HDMI-CEC" : ""].filter(Boolean).join(" · ");
+  const icon = hdmi ? ICON.tv : o.device === "default" ? ICON.plug : ICON.speaker;
+  const mixers = [["", "Software"], ["auto", "Hardware (auto)"], ...(sound?.mixers || []).map((m) => [m, "Hardware: " + m])];
+  const anyCard = o.device === "default" ? "<small>The card the system picks. It can be one of the other outputs: do not turn on both, or the second one is busy.</small>" : "";
+  const delay = hdmi ? "Usually 0. TVs are 50–150 ms late: set that delay on the other outputs of the group." : "Lines this output up with slower ones in its group (TVs are 50–150 ms late).";
+  const body = form(field(f("name"), "Name"), `<label>Device</label><div style="padding-top:6px"><code>${esc(o.device)}</code>${anyCard}</div>`, pid ? cecSwitch(pid) : "")
+    + sub("Audio", form(num(f("default_volume"), "Default volume", 0, MAX_VOLUME, "Its volume when it plays alone, its level when it is in a group."), num(f("delay_ms"), "Delay (ms)", 0, 2000, delay, 10), pick(f("mixer"), "Volume control", mixers)))
+    + (pid ? cecSettings(pid) : "");
+  const open = ui.open[o.device] || (!!pid && pid === ui.wantPort);
+  return panel(o.device, open, icon, esc(o.name), about, stateBadge(o) + `<label class="switch bare">${check(f("enabled"), o.name + " on")}</label>`, body);
+}
+function stateBadge(o) {
+  if (!V.a.outputs.some((x) => x.device === o.device && x.enabled)) return pill("off");
+  const st = S.players.flatMap((p) => p.output_states || []).find((x) => x.device === o.device)?.state || "idle";
+  const word = st.split(":")[0], kind = word === "playing" ? "ok" : /^(unavailable|error|no signal)/.test(st) ? "warn" : "";
+  return `<span class="badge ${kind}" title="${esc(st)}">${esc(word)}</span>`;
+}
+function cecSwitch(pid) {
+  if (!D["p:" + pid]) return "";
+  const f = `p:${pid}|cec.enabled`, p = portInfo(pid);
+  return line(f, "HDMI-CEC", `<label class="switch bare" style="padding-top:5px">${check(f, "Enable HDMI-CEC")}<span>Enable</span></label>`, `Controls the TV and receiver on HDMI ${p.hdmi} through <code>${esc(p.device)}</code>. They show up on Home and in Home Assistant.`);
+}
+function cecSettings(pid) {
+  const cfg = D["p:" + pid];
+  if (!cfg?.cec.enabled) return "";
+  const n = portInfo(pid).hdmi, node = port[pid].snap?.info?.node, f = (k) => `p:${pid}|cec.${k}`;
+  const auto = node && D["l:" + node] ? toggle(`l:${node}|auto`, "Turn on and switch to this board", "When a phone connects or something plays. Goes back as it was when the phone disconnects, or after 30 minutes of silence.") : "";
+  const list = (port[pid].snap?.devices || []).filter((d) => !HIDDEN_DEVICES.includes(d.id));
+  const rows = list.map((d) => `<div class="dev-row"><span class="grow">${esc(d.name)} <span class="muted" style="font-size:13px">· ${esc(KINDS[d.kind] || "Device")}</span></span>${btn("rename", "Rename", { a: pid, b: d.id })}${btn("forget", "Remove", { a: pid, b: d.id })}</div>`).join("") || "<small>None yet.</small>";
+  return sub("HDMI-CEC", auto
+    + toggle(f("report_events"), "Report HDMI-CEC actions over MQTT", `Remote keys, power and input changes seen on HDMI ${n} are published as MQTT events. Other apps and Home Assistant automations can act on them.`)
+    + toggle(f("mqtt_controls"), "Offer device controls over MQTT", `Home Assistant gets switches and buttons for the devices on HDMI ${n}: power, volume, mute, input and remote keys. Off: it only shows their state.`)
+    + toggle(f("audio_system"), "Act as the sound system", `The board takes the receiver role on HDMI ${n}. The TV then mutes its own speakers and sends its volume and mute keys here. Only without a receiver.`)
+    + `<div class="switch" style="cursor:default"><span class="sw-gap"></span><span class="grow">Devices found<small>A removed device comes back when it is seen again. Devices without HDMI-CEC show up in the TV's Input list after the TV is switched to them once.</small><div class="nest">${rows}</div></span></div>`);
+}
+// An HDMI port that no output is known to play on: TV control only.
+function portPanel(pid) {
+  const p = portInfo(pid), cfg = D["p:" + pid];
+  if (!cfg) return "";
+  const f = `p:${pid}|cec.enabled`;
+  const body = form(`<label>Device</label><div style="padding-top:6px"><code>${esc(p.device)}</code><small>No output is known to play on this port yet. MediaDeck learns it the first time an HDMI output plays to the receiver or TV here.</small></div>`) + cecSettings(pid);
+  const open = ui.open[pid] || pid === ui.wantPort;
+  return panel(pid, open, ICON.tv, `HDMI ${p.hdmi}`, ["TV control", cfg.cec.enabled ? "HDMI-CEC" : "off"].join(" · "), `<label class="switch bare">${check(f, `HDMI ${p.hdmi} HDMI-CEC`)}</label>`, body);
+}
+
+// ===== Groups
+function groupsSection() {
+  const panels = S.groups.map((g) => {
+    const p = S.players.find((x) => x.id === g.id);
+    const levels = g.outputs.map((d) => {
+      const o = S.outputs.find((x) => x.device === d);
+      return `<div class="vol"><span>${esc(outputName(d))}</span>${o?.enabled ? slider("lv|" + d, `data-output="${esc(d)}"`, o.volume, "Level of " + o.name) : "<small>Off</small>"}</div>`;
+    }).join("");
+    const body = `<div class="levels"><h3>Level of each output</h3>${levels}</div><div class="row" style="margin-top:16px">${btn("editGroup", "Edit", { a: g.id })}${btn("removeGroup", "Remove", { a: g.id })}</div>`;
+    return panel(g.id, ui.open[g.id], ICON.groups, esc(g.name), g.outputs.map((d) => esc(outputName(d))).join(" + "), p && playing(p) ? pill("playing", "ok") : "", body);
+  });
+  return panels.join("") || card("", `<div class="note" style="margin:0">No groups yet. A group plays the same sound on two or more outputs.</div>`);
+}
+
+// The dialog to create or edit a group: a title, a default volume and the outputs.
+function openGroup(id) {
+  const g = S.groups.find((x) => x.id === id), dlg = $("dlg");
+  const choice = (o) => {
+    const other = S.groups.find((x) => x !== g && x.outputs.includes(o.device)), off = !o.enabled && !g?.outputs.includes(o.device);
+    const note = off ? "<small>off</small>" : other ? `<small>moves from ${esc(other.name)}</small>` : "";
+    return `<label class="choice"><input type="checkbox" value="${esc(o.device)}" ${g?.outputs.includes(o.device) ? "checked" : ""} ${off ? "disabled" : ""}><span class="grow">${esc(o.name)}</span>${note}</label>`;
+  };
+  dlg.innerHTML = `<form method="dialog"><h2 id="dlgTitle">${g ? "Edit group" : "Create group"}</h2>
+    <div style="margin:14px 0"><label for="gTitle">Title</label><input type="text" id="gTitle" maxlength="${NAME_CHARS}" value="${esc(g?.name)}" placeholder="For example: Speakers" autocomplete="off"></div>
+    <div style="margin:0 0 14px"><label for="gDef" style="display:block;margin-bottom:4px">Default volume</label><input type="number" id="gDef" min="0" max="${MAX_VOLUME}" value="${g?.default_volume ?? S.volume}"></div>
+    <div id="gOutLabel">Outputs</div><fieldset aria-labelledby="gOutLabel">${S.outputs.map(choice).join("")}</fieldset>
+    <small style="margin-top:6px">Pick two or more.</small><small id="gWarn" role="status" style="margin-top:6px;color:var(--warn)"></small>
+    <div class="row" style="justify-content:flex-end;margin-top:16px"><button type="button" id="gCancel">Cancel</button><button id="gOk" class="primary">${g ? "Save" : "Create"}</button></div></form>`;
+  const picked = () => [...dlg.querySelectorAll("fieldset :checked")].map((x) => x.value);
+  // An output is in one group at most; a group left with fewer than two is removed.
+  const validate = () => {
+    const outs = picked(), gone = S.groups.filter((x) => x !== g && x.outputs.filter((d) => !outs.includes(d)).length < MIN_GROUP_OUTPUTS);
+    $("gOk").disabled = !$("gTitle").value.trim() || outs.length < MIN_GROUP_OUTPUTS;
+    $("gWarn").textContent = gone.map((x) => `The group "${x.name}" will be removed: it would have fewer than two outputs.`).join(" ");
+  };
+  dlg.oninput = validate;
+  validate();
+  $("gCancel").onclick = () => dlg.close();
+  dlg.querySelector("form").onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { id: g?.id || "", name: $("gTitle").value.trim(), default_volume: Math.min(MAX_VOLUME, Math.max(0, +$("gDef").value || 0)), outputs: picked() };
+    try {
+      const r = await send("api/groups", body);
+      ui.open[r.id] = true;
+      dlg.close();
+      await loadSound();
+    } catch (err) {
+      $("gWarn").textContent = err.message;
+    }
+  };
+  dlg.showModal();
+  $("gTitle").focus();
+}
+
+// ===== Settings
+function settingsSection() {
+  const gateway = V.b ? field("b|name", "Gateway name", `In the TV's input list (first 14 characters), Home Assistant and other apps. With several HDMI ports, Home Assistant adds "HDMI N".`) : "";
+  const bluetooth = `<label>Bluetooth name</label><div><div class="row"><b>${esc(S.name)}</b>${btn("renameBluetooth", "Change")}</div><small>The adapter's name: phones see it.</small></div>`;
+  return card("Names", form(gateway, bluetooth))
+    + card("Audio", form(num("a|latency_ms", "Buffer (ms)", 40, 1000, "Higher: fewer dropouts, more delay.", 10), num("a|max_volume", "Max volume", 1, MAX_VOLUME, "For everything that plays, on every output.")))
+    + card("Bluetooth", form(pick("a|max_bitpool", "Quality", QUALITIES, "", true), num("a|pairing_window_secs", "Pairing window (s)", 10, 600))
+      + `<div class="toggles">${toggle("a|multipoint", "Two phones connected at once", "The one that plays last wins. Off: a newly connected phone replaces the old one.")}${toggle("a|reconnect_on_start", "Reconnect last phone at start")}</div>`)
+    + card("DLNA", toggle("a|dlna.enabled", "DLNA renderer", "Home Assistant, Music Assistant and other DLNA apps can play here: each player is a renderer of its own.")
+      + toggle("a|resume_bluetooth", "Resume phone after DLNA playback", "The phone's music pauses while DLNA plays, then goes on."))
+    + (V.b ? card("HDMI-CEC", form(pick("b|cec.device_type", "Shows up on the TV as", DEVICE_TYPES, "Change only if the TV hides the board or its menu."))) : "")
+    + saveRow();
+}
+
+// ===== System: the setup check, status, then the details.
+function systemSection() {
+  const list = problems();
+  const problem = (p) => `<div class="prob"><b>${esc(p.title)}</b><small>${esc(p.detail)}</small>${p.fix?.length ? `<pre>${esc(p.fix.join("\n"))}</pre>${btn("copy", "Copy", { a: p.id })}` : ""}${p.help ? ` <a href="${esc(p.help)}" target="_blank" rel="noopener">More help</a>` : ""}</div>`;
+  const setup = list.length ? card("Setup", list.map(problem).join(""), btn("check", "Check again"), "warn") : card("Setup", `<div class="muted">Everything needed is in place.</div>`, btn("check", "Check again"));
+  const st = S.status, m = S.mqtt, n = S.stats;
+  const row = (name, value, ok) => `<dt>${name}</dt><dd><span class="dot ${ok === "warn" ? "warn" : ok ? "" : "bad"}"></span> ${value}</dd>`;
+  const bt = !st.bluez_ok ? ["BlueZ not reachable", false] : !st.adapter_ok ? ["No Bluetooth adapter", false] : [`${S.pairing_secs_left > 0 ? "Pairing" : "Ready"} · ${esc(st.adapter_address)}`, true];
+  const cec = !tv ? ["No HDMI-CEC adapter (/dev/cecN) was found at start: TV control is off.", false] : [tv.ports.map((p) => `HDMI ${p.hdmi}${p.enabled ? "" : " (off)"}`).join(", "), tv.ports.some((p) => p.enabled)];
+  const sound = n.decode_errors || n.underruns ? [`${n.decode_errors} decode errors, ${n.underruns} underruns`, "warn"] : ["No errors", true];
+  const mqtt = m.broker ? ["Connected · " + esc(m.broker), true] : m.enabled ? ["Not connected. Set MQTT_HOST, or MQTT_ENABLED=false.", false] : ["Off (MQTT_ENABLED)", false];
+  const password = S.password ? ["Set (WEB_PASSWORD)", true] : ["Not set: anyone on your network can open this page. Set WEB_PASSWORD when installing.", "warn"];
+  const peers = (tv?.peers || []).map((p) => row(esc(p.info.name), `${esc(p.info.app)} ${esc(p.info.version)} · ${p.online ? "online" : "offline"}`, p.online)).join("");
+  const status = `<dl style="margin:0">${row("MQTT broker", ...mqtt)}${row("Bluetooth", ...bt)}${row("HDMI-CEC", ...cec)}${row("Sound", ...sound)}${peers}${row("Page password", ...password)}</dl>`;
+  const ports = (tv?.ports || []).map((p) => {
+    const s = port[p.id]?.snap;
+    return `<dt>HDMI ${p.hdmi}</dt><dd>${esc(p.device)}${s ? ` · address ${esc(s.state.bus.physical_address || "none")} · id ${esc(s.info.node)}` : p.enabled ? " · not running" : " · off"}</dd>`;
+  }).join("");
+  const sessions = portIds().flatMap((id) => port[id]?.snap?.sessions || []).map((s) => `${s.owner}: ${s.held.map((h) => `${h.device} ${h.field}`).join(", ")}`).join("; ") || "None";
+  const notes = problems("info").map((p) => `<dt>${esc(p.title)}</dt><dd>${esc(p.detail)}</dd>`).join("");
+  const log = tv ? `<h3 style="margin-top:14px">Events</h3><div id="log">${ui.log.map(esc).join("<br>") || "None yet."}</div>` : "";
+  const diag = `<details class="card" data-open="diag" ${ui.open.diag ? "open" : ""}><summary><span class="chevron">${ICON.chevron}</span><h2>Diagnostics</h2></summary><dl>${ports}
+    <dt>Bluetooth adapter</dt><dd>${esc(st.adapter_address || "None")}</dd><dt>Sound</dt><dd>${n.packets} packets · ${n.decode_errors} decode errors · ${n.underruns} underruns</dd>
+    <dt>Open sessions</dt><dd>${esc(sessions)}</dd>${notes}</dl>${log}</details>`;
+  return setup + card("Status", status) + diag;
+}
+
+// --- sections
+const SECTIONS = [
+  { k: "home", t: "Home", i: ICON.home, sub: "What plays now, its volume, and the TV and receiver.", r: home },
+  { k: "phones", t: "Phones", i: ICON.phone, sub: "Phones that play here and work as a TV remote.", r: phonesSection, a: () => btn("pair", S.pairing_secs_left > 0 ? "Stop pairing" : "Pair new phone", { cls: S.pairing_secs_left > 0 ? "" : "primary" }) },
+  { k: "outputs", t: "Outputs", i: ICON.speaker, sub: "Each sound output of the board. To play the same on several, create a group.", r: outputsSection, a: () => btn("defaults", "Default volumes") },
+  { k: "groups", t: "Groups", i: ICON.groups, sub: "Outputs in a group play the same sound, in sync.", r: groupsSection, a: () => btn("editGroup", "Create group", { a: "", cls: "primary" }) },
+  { k: "settings", t: "Settings", i: ICON.settings, sub: "Names, audio, Bluetooth, DLNA and HDMI-CEC.", r: settingsSection },
+  { k: "system", t: "System", i: ICON.system, sub: "How the board and its connections are doing.", r: systemSection },
+];
+const saveRow = () => `<div class="save-row">${btn("save", "Save", { cls: "primary" })}${dirty() ? btn("discard", "Discard") : ""}<small role="status">${esc(ui.saved || (dirty() ? "Not saved yet" : ""))}</small></div>`;
+
+function draw() {
+  const brand = `<div class="logo">${ICON.speaker}</div><div class="grow"><div class="name"><b>Media<span>Deck</span></b><small>${esc(S?.version)}</small></div><small>Sound, screen and TV</small></div>${ui.offline ? pill("offline", "warn") : ""}`;
+  if (ui.login) {
+    $("brand").innerHTML = brand;
+    $("nav").innerHTML = "";
+    $("app").innerHTML = card("Password", `<p class="muted">This page needs the password set with WEB_PASSWORD.</p><form class="row" id="login"><input type="password" id="password" class="grow" autocomplete="current-password" aria-label="Password"><button class="primary">Open</button></form>`);
+    return;
+  }
+  if (!S || !V.a) return;
+  const key = JSON.stringify([S, tv, port, phones, linkData, V, D, ui.section, ui.tab, ui.open, ui.wantPort, ui.saved, ui.msg, ui.offline, ui.log.length]);
+  if (key === ui.shown) return;
+  ui.shown = key;
+  const focus = document.activeElement?.id;
+  const cur = SECTIONS.find((x) => x.k === ui.section) || SECTIONS[0];
+  const live = S.players.some(playing), warn = problems().length;
+  $("brand").innerHTML = brand;
+  $("nav").innerHTML = SECTIONS.map((x) => `<button type="button" id="n-${x.k}" data-do="nav" data-a="${x.k}" ${x.k === cur.k ? 'aria-current="page"' : ""}>${x.i}<span>${x.t}</span>${x.k === "home" && live ? '<span class="live" aria-label="playing"></span>' : x.k === "system" && warn ? '<span class="live warn" aria-label="setup problem"></span>' : ""}</button>`).join("");
+  const unsaved = dirty() && !["outputs", "settings"].includes(cur.k) ? `<div class="note row"><span class="grow">Changes in Outputs or Settings are not saved yet.</span>${btn("discard", "Discard")}${btn("save", "Save", { cls: "primary" })}</div>` : "";
+  const msg = ui.msg ? `<div class="card warn row" role="alert"><span class="grow">${esc(ui.msg)}</span>${btn("dismiss", ICON.x, { label: "Close", cls: "icon ghost" })}</div>` : "";
+  $("app").innerHTML = `<header class="page-head"><div><h1>${cur.t}</h1><p class="muted">${cur.sub}</p></div>${cur.a ? `<div class="row">${cur.a()}</div>` : ""}</header>${msg}${unsaved}${cur.r()}`;
+  if (focus) $(focus)?.focus({ preventScroll: true });
+}
+// The page is not redrawn while a field is being typed in, a slider dragged or the dialog is open.
+const busy = () => ui.dragging || $("dlg").open || !!document.activeElement?.matches?.("#app input[type=text], #app input[type=number], #app input[type=password], #app select");
+function render() {
+  if (busy()) ui.pending = true;
+  else draw();
+}
+
+// --- loading
+async function loadSound() {
+  try {
+    S = await call("api/state");
+    ui.offline = false;
+  } catch (e) {
+    ui.offline = !ui.login;
+  }
+  render();
+}
+async function loadConfig(cards) {
+  if (cards) found = await call("api/outputs").catch(() => found);
+  const a = await call("api/config");
+  // The cards of the board that are not outputs yet, so they can be turned on.
+  for (const c of found) {
+    if (!a.outputs.some((o) => o.device === c.id)) a.outputs.push({ device: c.id, name: c.name, enabled: false, delay_ms: 0, volume: MAX_VOLUME, default_volume: MAX_VOLUME, mixer: "" });
+  }
+  loaded("a", a);
+  render();
+}
+async function loadPort(id) {
+  const p = portInfo(id);
+  if (!p) return;
+  const [snap, cfg] = await Promise.all([p.started ? call(`tv/${id}/api/state`).catch(() => null) : null, call(`tv/${id}/api/config`).catch(() => null)]);
+  port[id] = { snap, cfg };
+  if (cfg) loaded("p:" + id, cfg);
+  render();
+}
+async function loadTv() {
+  try {
+    tv = await call("tv/api/ports");
+  } catch (e) {
+    tv = null;
+    return render();
+  }
+  await Promise.all(portIds().map(loadPort));
+  const [b, list, links] = await Promise.all([call("tv/api/config").catch(() => null), call("tv/api/phones").catch(() => phones), call("api/links").catch(() => linkData)]);
+  if (b) loaded("b", b);
+  phones = list;
+  linkData = links;
+  for (const g of linkData.gateways) loaded("l:" + g.info.node, linkData.links.find((l) => l.gateway === g.info.node) || { gateway: g.info.node, rules: [], auto: false });
+  listen();
+  render();
+}
+const loadAll = (cards) => Promise.all([loadSound(), loadConfig(cards), loadTv()]);
+
+// Events of every running port, newest first. They come in bursts (a held volume key): one reload per burst.
+const streams = {}, bursts = {};
+function listen() {
+  for (const p of tv.ports) {
+    if (!p.started || streams[p.id]) continue;
+    const s = new EventSource(`tv/${p.id}/api/events` + (token() ? "?token=" + encodeURIComponent(token()) : ""));
+    s.onmessage = (m) => {
+      ui.log.unshift(`${new Date().toLocaleTimeString()} HDMI ${p.hdmi} ${m.data}`);
+      ui.log.length = Math.min(ui.log.length, LOG_LINES);
+      clearTimeout(bursts[p.id]);
+      bursts[p.id] = setTimeout(() => loadPort(p.id), EVENT_BURST_MS);
+    };
+    streams[p.id] = s;
+  }
+  for (const id of Object.keys(streams)) {
+    if (!tv.ports.some((p) => p.id === id && p.started)) { streams[id].close(); delete streams[id]; }
+  }
+}
+
+// --- actions
+async function apply(id, target) {
+  const r = await send(`tv/${id}/api/cmd`, { id: "web-" + Date.now(), from: "web", action: "apply", targets: [target] });
+  ui.msg = (r?.results || []).filter((x) => !x.ok).map((x) => x.message || x.error).join(". ");
+  await loadPort(id);
+}
+// Phone keys work at once; other board settings wait for Save.
+async function saveKeys(value) {
+  const b = clone(V.b);
+  b.hid.enabled = value !== "off";
+  if (b.hid.enabled) b.hid.target = value;
+  await send("tv/api/config", b, "PUT");
+  if (D.b) D.b.hid = clone(b.hid);
+  V.b = b;
+  render();
+}
+async function save() {
+  const saved = [];
+  let restart = false;
+  try {
+    if (changed("a")) {
+      // Cards that were never turned on stay out of the list.
+      const a = { ...clone(D.a), volume: S.volume };
+      a.outputs = a.outputs.filter((o) => o.enabled || S.outputs.some((x) => x.device === o.device));
+      restart = !!(await send("api/config", a, "PUT"))?.restart_needed;
+      saved.push("a");
+    }
+    if (V.b && changed("b")) { await send("tv/api/config", D.b, "PUT"); saved.push("b"); }
+    for (const id of portIds()) {
+      const k = "p:" + id;
+      if (!V[k] || !changed(k)) continue;
+      // The port opens or closes first; its other settings then go to the running port.
+      if (D[k].cec.enabled !== V[k].cec.enabled) await send(`tv/api/ports/${id}/enabled`, { enabled: D[k].cec.enabled });
+      if (!same({ ...D[k], cec: { ...D[k].cec, enabled: V[k].cec.enabled } }, V[k])) await send(`tv/${id}/api/config`, D[k], "PUT");
+      saved.push(k);
+    }
+    const links = Object.keys(D).filter((k) => k.startsWith("l:"));
+    if (links.some(changed)) {
+      const shown = links.map((k) => D[k].gateway);
+      const list = linkData.links.filter((l) => !shown.includes(l.gateway));
+      for (const k of links) {
+        const l = D[k];
+        if (l.auto || linkData.links.some((x) => x.gateway === l.gateway)) list.push({ ...l, rules: (l.rules || []).filter((r) => !managed(r)) });
+      }
+      await send("api/links", list, "PUT");
+      saved.push(...links);
+    }
+    ui.saved = restart ? "Saved. Restart the app to apply all changes." : "Saved.";
+  } catch (e) {
+    ui.saved = "Not saved: " + e.message;
+  }
+  await loadAll(true);
+  for (const k of saved) D[k] = clone(V[k]);
+  setTimeout(() => { ui.saved = ""; render(); }, SAVED_MS);
+}
+const ACTIONS = {
+  nav(a) { ui.section = a; ui.msg = ""; scrollTo(0, 0); },
+  tab(a) { ui.tab = a; },
+  dismiss() { ui.msg = ""; },
+  media(a) { return send("api/media/" + a).then(() => setTimeout(loadSound, EVENT_BURST_MS)); },
+  pair() { return send(S.pairing_secs_left > 0 ? "api/pair/cancel" : "api/pair").then(() => setTimeout(loadSound, EVENT_BURST_MS)); },
+  phone(a, b) {
+    if (b === "remove" && !confirm("Remove this phone? It must pair again to play music or work as a remote.")) return;
+    return send(`api/devices/${a}/${b}`).then(() => setTimeout(loadSound, EVENT_BURST_MS));
+  },
+  defaults() { return send("api/outputs/restore").then(loadSound); },
+  check(a, b, el) {
+    el.disabled = true;
+    el.textContent = "Checking…";
+    send("api/checks").then(() => setTimeout(loadAll, CHECK_WAIT_MS), fail);
+    return KEEP;
+  },
+  copy(a, b, el) {
+    navigator.clipboard?.writeText(el.previousElementSibling.textContent).then(() => { el.textContent = "Copied"; }, () => { el.textContent = "Select and copy"; });
+    return KEEP;
+  },
+  power(a, b) { const s = port[a].snap.state.devices[b] || {}; return apply(a, { device: b, power: s.power === "on" ? "standby" : "on" }); },
+  vol(a, b, el) { return apply(a, { device: b, volume: el.dataset.c }); },
+  rename(a, b) { const name = prompt("Name"); if (name !== null) return send(`tv/${a}/api/devices/${b}/name`, { name }).then(() => loadPort(a)); },
+  forget(a, b) {
+    if (confirm("Remove this device? Its Home Assistant entities are removed too. It comes back when it is seen again.")) return send(`tv/${a}/api/devices/${b}/forget`).then(() => loadPort(a));
+  },
+  renameBluetooth() { const n = prompt("Bluetooth name", S.name); if (n && n.trim()) return send("api/bluetooth-name", { name: n.trim() }).then(loadSound); },
+  editGroup(a) { openGroup(a); return KEEP; },
+  removeGroup(a) { return call("api/groups/" + encodeURIComponent(a), { method: "DELETE" }).then(loadSound); },
+  save() { return save(); },
+  discard() { D = clone(V); ui.saved = ""; },
+};
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button[data-do]");
+  const act = b && ACTIONS[b.dataset.do];
+  if (!act) return;
+  try {
+    const r = act(b.dataset.a, b.dataset.b, b);
+    if (r === KEEP) return;
+    draw();
+    await r;
+  } catch (err) {
+    ui.msg = err.message;
+  }
+  draw();
+});
+function edit(t) {
+  const [part, path] = t.dataset.f.split("|");
+  write(D[part], path, t.type === "checkbox" ? t.checked : t.type === "number" || "num" in t.dataset ? +t.value : t.value);
+}
+document.addEventListener("change", (e) => {
+  const t = e.target;
+  // Volumes, the input and "Phones play on" work at once; form fields wait for Save.
+  if (t.tagName === "SELECT") t.blur();
+  if (t.dataset.f) { edit(t); ui.saved = ""; draw(); }
+  else if (t.dataset.player) send(`api/players/${encodeURIComponent(t.dataset.player)}/volume`, { volume: +t.value }).then(loadSound, fail).finally(() => { ui.dragging = false; });
+  else if (t.dataset.output) send("api/outputs/volume", { device: t.dataset.output, volume: +t.value }).then(loadSound, fail).finally(() => { ui.dragging = false; });
+  else if (t.dataset.cmd) apply(t.dataset.cmd, { device: t.dataset.device, [t.dataset.field]: t.value }).catch(fail);
+  else if (t.id === "phonesOn") send("api/phones/player", { player: t.value }).then(loadSound, fail);
+  else if (t.id === "keys") saveKeys(t.value).catch(fail);
+});
+document.addEventListener("input", (e) => {
+  const t = e.target;
+  if (t.dataset.f && (t.type === "text" || t.type === "number")) edit(t);
+  if (t.type === "range") {
+    ui.dragging = true;
+    const n = t.nextElementSibling;
+    if (n?.classList.contains("num")) n.textContent = t.value;
+  }
+});
+document.addEventListener("focusout", () => setTimeout(() => { if (ui.pending && !busy()) { ui.pending = false; draw(); } }));
+document.addEventListener("toggle", (e) => {
+  const k = e.target.dataset?.open;
+  if (k === undefined) return;
+  ui.open[k] = e.target.open;
+  if (!e.target.open) ui.wantPort = "";
+}, true);
+document.addEventListener("submit", (e) => {
+  if (e.target.id !== "login") return;
+  e.preventDefault();
+  try { localStorage.setItem("token", $("password").value.trim()); } catch (err) { /* private mode: asked again next time */ }
+  location.reload();
+});
+$("dlg").addEventListener("close", () => render());
+
+// #outputs-cec1 opens a section and a panel; the old TV page's #cec1 opens that port's panel.
+for (const k of location.hash.slice(1).split("-").filter(Boolean)) {
+  if (SECTIONS.some((x) => x.k === k)) ui.section = k;
+  else if (/^cec\d+$/.test(k)) { ui.section = "outputs"; ui.wantPort = k; }
+  else ui.open[k] = true;
+}
+loadAll(true).catch(fail);
+setInterval(loadSound, SOUND_POLL_MS);
+setInterval(() => { loadConfig().catch(() => {}); loadTv(); }, TV_POLL_MS);
+}
+</script>
+</body>
+</html>

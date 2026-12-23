@@ -1,5 +1,5 @@
-//! The web server: the audio page at `/`, the HDMI-CEC page at `/tv/`, and the DLNA player.
-//! One page (the approved mockup) replaces both pages later.
+//! The web server: the page at `/` with the sound API, the HDMI-CEC API under `/tv`, and the
+//! DLNA players.
 pub mod access;
 pub mod audio;
 pub mod audio_settings;
@@ -15,8 +15,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 const TV_PATH: &str = "/tv";
-const NO_TV: &str = "<!DOCTYPE html><meta charset=\"utf-8\"><title>MediaDeck · TV</title>\
-    <p>No HDMI-CEC adapter (/dev/cecN) was found at start: TV control is off. <a href=\"../\">Back</a></p>";
 
 /// What the access check needs.
 #[derive(Clone)]
@@ -36,9 +34,12 @@ pub struct Pages {
 pub async fn serve(settings: Arc<SettingsService>, pages: Pages, on_new_address: Arc<dyn Fn() + Send + Sync>) {
     let port = settings.get().web.port;
     let mut router = pages.audio;
-    router = router.nest(TV_PATH, pages.tv.unwrap_or_else(no_tv));
-    // Relative, so it also works behind Home Assistant ingress, which adds a path prefix.
-    router = router.route("/tv/", axum::routing::get(|| async { axum::response::Redirect::to("../tv") }));
+    // Without an HDMI-CEC adapter the TV API answers 404, and the page shows TV control as off.
+    router = router.nest(TV_PATH, pages.tv.unwrap_or_default());
+    // The old TV page's address. Relative, so it also works behind Home Assistant ingress, which
+    // adds a path prefix.
+    router = router.route(TV_PATH, axum::routing::get(|| async { axum::response::Redirect::to("./") }));
+    router = router.route("/tv/", axum::routing::get(|| async { axum::response::Redirect::to("../") }));
     let guard = Guard { settings, on_new_address };
     router = router.layer(axum::middleware::from_fn_with_state(guard, check_access));
     if let Some(dlna) = pages.dlna {
@@ -52,12 +53,6 @@ pub async fn serve(settings: Arc<SettingsService>, pages: Pages, on_new_address:
     if let Err(e) = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await {
         log::error!("web server: {e}");
     }
-}
-
-/// The TV page when the board has no HDMI-CEC adapter.
-fn no_tv() -> Router {
-    let page = || async { ([(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], NO_TV) };
-    Router::new().route("/", axum::routing::get(page))
 }
 
 async fn check_access(State(guard): State<Guard>, req: Request, next: Next) -> Response {

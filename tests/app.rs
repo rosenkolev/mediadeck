@@ -113,12 +113,13 @@ fn status(result: Result<ureq::Response, ureq::Error>) -> u16 {
 }
 
 #[test]
-fn both_pages_are_served() {
+fn one_page_for_sound_and_tv() {
     let deck = Deck::start("pages", &[]);
-    let audio = ureq::get(&deck.url("/")).call().unwrap().into_string().unwrap();
-    assert!(audio.contains("<title>MediaDeck</title>"));
-    let tv = ureq::get(&deck.url("/tv/")).call().unwrap().into_string().unwrap(); // redirected to /tv
-    assert!(tv.contains("No HDMI-CEC adapter"), "without an adapter the TV page says so");
+    for path in ["/", "/tv", "/tv/"] {
+        let page = ureq::get(&deck.url(path)).call().unwrap().into_string().unwrap(); // redirected to /
+        assert!(page.contains("<title>MediaDeck</title>"), "{path}");
+    }
+    assert_eq!(status(deck.page_call("GET", "/tv/api/ports").call()), 404, "without an adapter there is no TV control");
 }
 
 #[test]

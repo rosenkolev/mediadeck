@@ -159,7 +159,7 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 - One settings file, `/data/settings.json`. Values from the environment win and are never saved.
 - One BlueZ session, in `infrastructure`, behind the `Bluetooth` handle. It reaches the sound only
   through the `PhoneAudio` port.
-- One web server: the sound page at `/`, the TV page at `/tv`, one access check.
+- One web server and one access check. The sound API is under `/api`, the TV API under `/tv/api`.
 - One problem list type, one clock, and one way to find the MQTT broker.
 - The sound handover rules (`domain/playback.rs`) as plain code with tests.
 - The link between the sound and the TV is direct calls through `TvPorts`, not MQTT
@@ -170,6 +170,11 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   of older settings files becomes a group of the outputs that were on. Phones, the TV link and the old
   page's volume use the player that phones play on. MQTT has a volume per group. The web API has
   `/api/groups`, `/api/players/{id}/volume` and `/api/phones/player`.
+- **The new page** (`web/index.html`) from the mockup replaces both old pages; `/tv` leads to it. Not
+  in it yet: the screen parts (Use for, Video, photos), "Disable" for a TV or receiver (it has Remove,
+  as before) and Stop. Home shows the TV and receiver of a player's HDMI port once an output has
+  played there: the port is matched by the HDMI address the output learned from the receiver or TV.
+  An HDMI port that no output is matched to has a panel of its own in Outputs.
 
 Still open:
 
@@ -180,7 +185,7 @@ Still open:
 - **`audio` and `cec` still share large state structs.** They split into handles with the audio
   groups (phase 1), when the sound part gets its new shape anyway.
 - **Fake BlueZ, ALSA and CEC adapters** for whole-app tests with phones and a TV.
-- **The new page** from the mockup, with Groups, the group dialog and "Phones play on".
+- **Disable a TV or receiver** (saved, so it stays disabled after a restart), in place of Remove.
 - **The TV and receiver of each player.** TV volume keys and the TV rules still act on the player
   that phones play on, not on the player of that HDMI port.
 - **A removed player's renderer** is not announced as gone over SSDP; controllers forget it

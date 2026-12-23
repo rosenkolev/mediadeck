@@ -298,15 +298,17 @@ impl App {
     pub fn snapshot(&self) -> serde_json::Value {
         let cfg = self.cfg();
         let phones = self.phones_player();
+        let addresses = crate::audio::hdmi::learned_addresses(self);
         serde_json::json!({
             "name": cfg.name,
+            "version": crate::VERSION,
             "playback": crate::audio::tv_link::playback(self),
             "volume": self.volume(),
             "source": phones.output.current(),
             "pairing_secs_left": self.bluetooth.pairing_secs_left(now()),
             "outputs": cfg.audio.outputs.iter().map(|o| serde_json::json!({
                 "device": o.device, "name": o.name, "enabled": o.enabled, "volume": o.volume,
-                "default_volume": o.default_volume,
+                "default_volume": o.default_volume, "hdmi_address": addresses.get(&o.device),
             })).collect::<Vec<_>>(),
             "groups": cfg.audio.groups,
             "players": self.players_json(),

@@ -13,7 +13,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use std::sync::Arc;
 
-const INDEX: &str = include_str!("../../web/audio.html");
+const INDEX: &str = include_str!("../../web/index.html");
 
 /// The audio page and its API.
 pub fn router(app: Arc<App>) -> Router {

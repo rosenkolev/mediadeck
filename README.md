@@ -5,7 +5,7 @@ photos and video on HDMI, and TV and receiver control over HDMI-CEC.
 
 Work in progress: it replaces [bluetooth-to-speaker](https://github.com/rosenkolev/bluetooth-to-speaker)
 and [bluetooth-to-hdmi-cec](https://github.com/rosenkolev/bluetooth-to-hdmi-cec). Today both parts run
-in one program with one settings file; the sound page is at `/` and the TV page at `/tv`.
+in one program with one settings file; one page at `/` shows the sound and the TV.
 [The plan](docs/plan.md) says what comes next.
 
 ## Run
@@ -28,7 +28,7 @@ outer ones, and `tests/architecture.rs` checks that.
 | `src/domain` | Rules and plain types: settings, phones and pairing, who has the sound, problems, CEC messages |
 | `src/application` | Workflows and their ports: the settings service, the `Bluetooth` handle, problems |
 | `src/infrastructure` | I/O: files, the environment, the BlueZ session, the Supervisor, the clock |
-| `src/web`, `src/mqtt`, `src/dlna` | Adapters: the web pages and their API, Home Assistant over MQTT, the DLNA player |
+| `src/web`, `src/mqtt`, `src/dlna` | Adapters: the web page and its API, Home Assistant over MQTT, the DLNA player |
 | `src/audio`, `src/cec`, `src/bluetooth` | Sound cards and streams, HDMI-CEC per HDMI port, SBC and phone keys: not split into the layers yet |
 
 `tests/app.rs` runs the whole program without hardware and uses it through the web API.

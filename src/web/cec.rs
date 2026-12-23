@@ -1,11 +1,11 @@
-//! The HDMI-CEC page and its API.
+//! The HDMI-CEC API. The page at `/` shows it.
 
 use crate::application::bluetooth::{Bluetooth, Command};
 use crate::cec::gateway::App;
 use crate::domain::bluetooth::Phone;
 use crate::web::cec_settings::TvPage;
 use axum::extract::{Path, State};
-use axum::http::{header, StatusCode};
+use axum::http::StatusCode;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -16,7 +16,6 @@ use serde_json::json;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-const INDEX: &str = include_str!("../../web/cec.html");
 /// BlueZ limit for an adapter name.
 const MAX_BLUETOOTH_NAME: usize = 248;
 
@@ -38,12 +37,11 @@ impl Board {
     }
 }
 
-/// The HDMI-CEC page and its API. Each port's API is under `/cec{N}/api/...`; the board's own
+/// The HDMI-CEC API. Each port's API is under `/cec{N}/api/...`; the board's own
 /// calls (ports, settings, pairing) are under `/api/...`.
 pub fn router(gateways: Vec<Arc<App>>, main: Arc<App>, bluetooth: Arc<Bluetooth>) -> Router {
     let board = Arc::new(Board { gateways: gateways.clone(), main, bluetooth });
     let mut router = Router::new()
-        .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
         .route("/api/info", get(|State(b): State<Arc<Board>>| async move { Json(b.main.info()) }))
         .route("/api/ports", get(ports))
         .route("/api/ports/{id}/enabled", post(set_enabled))
