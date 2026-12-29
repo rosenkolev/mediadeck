@@ -1003,8 +1003,8 @@ fn a_crashed_player_starts_again_and_the_music_goes_on() {
     deck.state_when("the photo shows", |s| s["screen"]["state"] == "photo");
     let started = deck.player.started();
     deck.player.crash();
+    tv_when("the player started again", || deck.player.started() > started);
     deck.state_when("the photo shows again", |s| s["screen"]["state"] == "photo" && s["source"] == "bluetooth");
-    assert!(deck.player.started() > started, "the player started again");
     deck.cards_when("the music never stopped", |c| c.level(DEFAULT_CARD) > AUDIBLE);
 }
 
