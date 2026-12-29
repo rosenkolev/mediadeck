@@ -285,9 +285,6 @@ impl App {
             if !from_bt && player == cfg.audio.phones_play_on {
                 self.bluetooth.send(Command::VolumeChanged(now));
             }
-            if let Some(screen) = self.screen.get() {
-                screen.volume_changed();
-            }
             self.notify();
         }
         true

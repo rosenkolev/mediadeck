@@ -61,4 +61,8 @@ impl PhoneAudio for SoundForPhones {
     fn check_setup(&self) {
         self.0.check_now.notify_one();
     }
+
+    fn delay_ms(&self) -> u32 {
+        crate::domain::players::phone_delay_ms(&self.0.cfg().audio)
+    }
 }

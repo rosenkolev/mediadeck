@@ -93,6 +93,12 @@ define("output-panel", class extends Live {
             hint=${hdmi ? "Usually 0. TVs are 50–150 ms late: set that delay on the other outputs of the group." : "Lines this output up with slower ones in its group (TVs are 50–150 ms late)."}
           ></form-field>
           <form-field f=${f("mixer")} type="select" .options=${mixers} label="Volume control"></form-field>
+          <form-switch
+            f=${f("share")}
+            label="Share with other programs"
+            hint="Other programs can play on this card at the same time, through ALSA dmix. Off: MediaDeck holds the card while it plays and for 10 s after."
+            ?hidden=${!/^(plug)?hw:/.test(o.device)}
+          ></form-switch>
         </card-section>
         ${o.use_for === "video" ? html`<card-section heading="Video">
           <form-field

@@ -22,6 +22,9 @@ pub use crate::domain::problems::{other_sink, Level, Problem};
 pub async fn run(app: Arc<App>) {
     tokio::time::sleep(Duration::from_secs(3)).await; // let BlueZ and MQTT start first
     privilege_problems(&app);
+    if crate::infrastructure::environment::home_assistant() {
+        app.set_problem(home_assistant_app());
+    }
     let mut conn: Option<Connection> = None;
     // Opening an idle output can click on some sound cards: test every output only at
     // start and when asked; the timer re-tests only outputs that have a problem.
@@ -133,6 +136,21 @@ fn privilege_problems(app: &App) {
             .help("stutter"),
         );
     }
+}
+
+/// The Supervisor gives an app the devices that were there when it started, and no input
+/// devices at all.
+fn home_assistant_app() -> Problem {
+    Problem::new(
+        "home_assistant_app",
+        Level::Info,
+        "Devices plugged in later need a restart of the app",
+        "Home Assistant gives an app the devices that are there when it starts: a sound card, \
+         HDMI-CEC adapter or Bluetooth adapter plugged in later shows after the app restarts. \
+         Phone keys don't work in the app: it gets no input devices.",
+    )
+    .fix(&["# Settings > Apps > MediaDeck > Restart"])
+    .help("home-assistant-app")
 }
 
 async fn check_dbus(app: &App, conn: Option<&Connection>) {
@@ -428,7 +446,7 @@ fn check_sound(app: &App, full: bool) {
         if !full && !known.contains(&id) {
             continue;
         }
-        let errno = match app.cards().probe(&o.device) {
+        let errno = match app.cards().probe(&o.pcm_name()) {
             Ok(()) => {
                 app.clear_problem(&id);
                 continue;

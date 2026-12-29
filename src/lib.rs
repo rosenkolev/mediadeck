@@ -33,7 +33,7 @@ pub use cec::sys::Found as CecAdapter;
 pub use display::fake_player::FakePlayer;
 /// The words MediaDeck and its player process speak, for `mediadeck-player`.
 pub mod player_protocol {
-    pub use crate::domain::screen::{PlayerCommand, PlayerEvent};
+    pub use crate::domain::screen::{PlayerCommand, PlayerEvent, SOUND_CHANNELS, SOUND_FD, SOUND_RATE};
 }
 pub use domain::settings::Overrides;
 pub use privilege::Privilege;

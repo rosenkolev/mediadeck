@@ -28,6 +28,9 @@ LABEL org.opencontainers.image.title="MediaDeck" \
 # the stateful ones in -good, software decoding in gst-libav.
 RUN apk add --no-cache alsa-lib sbc libgcc ca-certificates \
     gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-libav
+# "Share with other programs" (ALSA dmix): programs of any user on the host may join a card
+# that MediaDeck shares.
+RUN echo 'defaults.pcm.ipc_perm 0666' > /etc/asound.conf
 COPY --from=build /usr/local/bin/mediadeck /usr/local/bin/mediadeck-player /usr/local/bin/
 ENV DATA_DIR=/data
 VOLUME /data

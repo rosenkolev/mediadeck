@@ -95,7 +95,8 @@ ps -e | grep -Ei 'pipewire|pulse|wireplumber|bluealsa'
 - An output shows **unavailable**: the device is missing. For HDMI, the TV or receiver must
   be on.
 - **Used by another program**: PulseAudio, PipeWire or another player on the host keeps the
-  card open. `sudo fuser -v /dev/snd/*` shows which.
+  card open. `sudo fuser -v /dev/snd/*` shows which. When both should play, turn on **Share
+  with other programs** on the output; see [Outputs](configuration.md#outputs).
 - Jack still silent: some codecs start muted. Run `alsamixer -c <card>` on the host and
   unmute the headphone or line-out switches.
 - `/dev/snd` must be passed to the container, and the **Sound cards** Module must be on.
@@ -327,12 +328,30 @@ The **MQTT** Module is off, or the broker refuses MediaDeck. Set the broker with
 itself). **Diagnostics** in System shows the connection. See
 [Home Assistant](home-assistant.md).
 
+## Home Assistant app
+
+Home Assistant gives an app the devices that are there when it starts, and no input devices.
+
+- A sound card, HDMI-CEC adapter or Bluetooth adapter plugged in later shows after the app
+  restarts: **Settings > Apps > MediaDeck > Restart**.
+- Phone keys don't work in the app, and the page doesn't offer them.
+
 ## Home Assistant does not find the DLNA player
 
 - MediaDeck needs the host network (`network_mode: host`) for SSDP discovery.
 - Discovery can take a few minutes after Home Assistant starts.
 - Several network interfaces (Docker bridges, VPN): set `ADVERTISE_IP` to the LAN address.
 - The **DLNA** Module must be on.
+
+## Another program scans for Bluetooth devices
+
+A program on the host searches for Bluetooth devices with the adapter MediaDeck uses: most
+often Home Assistant's Bluetooth integration, for BLE sensors. A scan takes radio time from the
+phone's sound, which can stutter while it runs. MediaDeck never scans itself.
+
+- In Home Assistant: **Settings > Devices & services > Bluetooth > Configure**, turn on
+  **passive scanning**.
+- Or give one of them its own adapter (a USB dongle) and set `BT_ADAPTER` for MediaDeck.
 
 ## Wi-Fi drops or the board freezes while streaming
 

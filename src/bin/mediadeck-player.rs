@@ -5,12 +5,13 @@
 //! nothing to show, the picture is black. Its log goes to stderr.
 //!
 //! `--connector card0-HDMI-A-1`: the DRM connector to show on; without it, kmssink picks one.
-//! `MEDIADECK_VIDEO_SINK` and `MEDIADECK_AUDIO_SINK` replace kmssink and alsasink (tests use
-//! fakesink).
+//! `MEDIADECK_VIDEO_SINK` replaces kmssink (tests use fakesink). A video's sound goes to
+//! MediaDeck as raw PCM on file descriptor 3 (`player_protocol::SOUND_FD`), and MediaDeck plays
+//! it on its sound cards.
 
 use gstreamer as gst;
 use gstreamer::prelude::*;
-use mediadeck::player_protocol::{PlayerCommand, PlayerEvent};
+use mediadeck::player_protocol::{PlayerCommand, PlayerEvent, SOUND_CHANNELS, SOUND_FD, SOUND_RATE};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::mpsc;
@@ -45,7 +46,6 @@ struct Player {
     /// The DRM card, given to kmssink as `fd`; see `open_card`.
     card: Option<std::fs::File>,
     video_sink: String,
-    audio_sink: String,
     pipeline: Option<gst::Element>,
     now: Now,
     /// The photo or video that shows, for its errors.
@@ -73,19 +73,31 @@ impl Player {
         Ok(sink)
     }
 
-    fn audio_sink(&self, device: Option<&str>) -> Result<gst::Element, String> {
-        let Some(device) = device else {
+    /// The video's sound as raw PCM on `SOUND_FD`, in real time; without sound, nowhere.
+    fn audio_sink(sound: bool) -> Result<gst::Element, String> {
+        if !sound {
             return gst::ElementFactory::make("fakesink").property("sync", true).build().map_err(|e| e.to_string());
-        };
-        let sink =
-            gst::ElementFactory::make(&self.audio_sink).build().map_err(|e| format!("{}: {e}", self.audio_sink))?;
-        if sink.has_property("device") {
-            sink.set_property("device", device);
         }
-        if sink.has_property("sync") {
-            sink.set_property("sync", true);
-        }
-        Ok(sink)
+        let caps = gst::Caps::builder("audio/x-raw")
+            .field("format", "S16LE")
+            .field("layout", "interleaved")
+            .field("rate", SOUND_RATE as i32)
+            .field("channels", SOUND_CHANNELS as i32)
+            .build();
+        let filter =
+            gst::ElementFactory::make("capsfilter").property("caps", caps).build().map_err(|e| e.to_string())?;
+        let sink = gst::ElementFactory::make("fdsink")
+            .property("fd", SOUND_FD)
+            .property("sync", true)
+            .build()
+            .map_err(|e| format!("fdsink: {e}"))?;
+        let (convert, resample) = (make("audioconvert")?, make("audioresample")?);
+        let bin = gst::Bin::new();
+        bin.add_many([&convert, &resample, &filter, &sink]).map_err(|e| e.to_string())?;
+        gst::Element::link_many([&convert, &resample, &filter, &sink]).map_err(|e| e.to_string())?;
+        let pad = convert.static_pad("sink").ok_or("no sink pad")?;
+        bin.add_pad(&gst::GhostPad::with_target(&pad).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        Ok(bin.upcast())
     }
 
     fn stop(&mut self) {
@@ -153,14 +165,7 @@ impl Player {
         self.start(pipeline.upcast(), Now::Photo)
     }
 
-    fn video(
-        &mut self,
-        uri: &str,
-        audio: Option<&str>,
-        volume: u8,
-        position_ms: u64,
-        lip_sync_ms: i32,
-    ) -> Result<(), String> {
+    fn video(&mut self, uri: &str, sound: bool, position_ms: u64, lip_sync_ms: i32) -> Result<(), String> {
         let playbin = gst::ElementFactory::make("playbin3").property("uri", uri).build().map_err(|e| e.to_string())?;
         if let Some(bin) = playbin.downcast_ref::<gst::Bin>() {
             // Say which video decoder GStreamer picked: hardware or software.
@@ -173,8 +178,7 @@ impl Player {
             });
         }
         playbin.set_property("video-sink", self.video_sink()?);
-        playbin.set_property("audio-sink", self.audio_sink(audio)?);
-        playbin.set_property("volume", linear(volume));
+        playbin.set_property("audio-sink", Self::audio_sink(sound)?);
         // playsink delays the picture for a positive av-offset and the sound for a negative one.
         playbin.set_property("av-offset", -i64::from(lip_sync_ms) * 1_000_000);
         self.stop();
@@ -255,8 +259,8 @@ impl Player {
                     let _ = self.black();
                 }
             },
-            PlayerCommand::Video { uri, audio, volume, position_ms, lip_sync_ms } => {
-                match self.video(&uri, audio.as_deref(), volume, position_ms, lip_sync_ms) {
+            PlayerCommand::Video { uri, sound, position_ms, lip_sync_ms } => {
+                match self.video(&uri, sound, position_ms, lip_sync_ms) {
                     Ok(()) => self.uri = uri,
                     Err(e) => {
                         failed(e, uri);
@@ -289,22 +293,12 @@ impl Player {
                     failed(e, String::new());
                 }
             }
-            PlayerCommand::Volume { volume } => {
-                if let (Some(p), Now::Video) = (&self.pipeline, &self.now) {
-                    p.set_property("volume", linear(volume));
-                }
-            }
         }
     }
 }
 
 fn make(name: &str) -> Result<gst::Element, String> {
     gst::ElementFactory::make(name).build().map_err(|e| format!("{name}: {e}"))
-}
-
-/// A volume from the page (0–100, as heard) as GStreamer's linear factor.
-fn linear(volume: u8) -> f64 {
-    (f64::from(volume.min(100)) / 100.0).powi(3)
 }
 
 /// The first error on the pipeline's bus, if it has one.
@@ -483,7 +477,6 @@ fn main() {
         connector_id: connector.and_then(|c| connector_id(c, card.as_ref())),
         card,
         video_sink: std::env::var("MEDIADECK_VIDEO_SINK").unwrap_or_else(|_| "kmssink".into()),
-        audio_sink: std::env::var("MEDIADECK_AUDIO_SINK").unwrap_or_else(|_| "alsasink".into()),
         pipeline: None,
         now: Now::Black,
         uri: String::new(),

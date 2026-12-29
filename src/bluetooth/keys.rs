@@ -29,11 +29,13 @@ pub async fn run(
     discovery: Arc<Discovery>,
 ) {
     let mut devices = discovery.watch(&["input"]);
-    while !app.cfg().keys.enabled {
+    // In the Home Assistant app phone keys can never work: said at once, and the page hides them.
+    let in_app = crate::infrastructure::environment::home_assistant();
+    while !app.cfg().keys.enabled && !(in_app && !inputs.present()) {
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
     if !inputs.present() {
-        let problem = if crate::infrastructure::environment::home_assistant() {
+        let problem = if in_app {
             Problem::new("hid", Level::Info, "Phone keys are off", "Home Assistant apps get no input devices.")
                 .help("phone-keys-are-off")
         } else {

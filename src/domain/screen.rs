@@ -63,6 +63,13 @@ pub const PICTURE_PROTOCOLS: &str = "http-get:*:image/jpeg:*,http-get:*:image/pn
 http-get:*:image/webp:*,http-get:*:video/mp4:*,http-get:*:video/x-matroska:*,http-get:*:video/webm:*,\
 http-get:*:video/quicktime:*,http-get:*:video/mp2t:*,http-get:*:video/mpeg:*";
 
+/// The player writes a video's sound to this file descriptor, which MediaDeck opens as a pipe
+/// when it starts the player: raw PCM, signed 16-bit little-endian, interleaved, as it plays.
+/// MediaDeck plays it on every output of the player the video output is in.
+pub const SOUND_FD: i32 = 3;
+pub const SOUND_RATE: u32 = 48_000;
+pub const SOUND_CHANNELS: u32 = 2;
+
 /// A command to the player process, one JSON object per line on its stdin.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -75,26 +82,22 @@ pub enum PlayerCommand {
     Photo {
         uri: String,
     },
-    /// Play a video. `audio`: the ALSA device for its sound; none: no sound.
+    /// Play a video. `sound`: its sound goes to [`SOUND_FD`]; else it plays without sound.
     Video {
         uri: String,
-        audio: Option<String>,
-        volume: u8,
+        sound: bool,
         position_ms: u64,
         /// The sound plays this much later than the picture (negative: earlier).
         #[serde(default)]
         lip_sync_ms: i32,
     },
-    /// Pause, keeping the picture and the sound device.
+    /// Pause, keeping the picture.
     Pause,
     Resume,
-    /// Stop, remember the position and free the sound device; the screen goes black.
+    /// Stop and remember the position; the screen goes black.
     Suspend,
     /// A black picture: nothing to show.
     Black,
-    Volume {
-        volume: u8,
-    },
     /// Answered with `Pong`: the player is alive.
     Ping,
 }
@@ -312,13 +315,7 @@ mod tests {
 
     #[test]
     fn commands_and_events_are_one_json_object_each() {
-        let cmd = PlayerCommand::Video {
-            uri: "http://a/b.mp4".into(),
-            audio: None,
-            volume: 40,
-            position_ms: 0,
-            lip_sync_ms: 0,
-        };
+        let cmd = PlayerCommand::Video { uri: "http://a/b.mp4".into(), sound: false, position_ms: 0, lip_sync_ms: 0 };
         let line = serde_json::to_string(&cmd).unwrap();
         assert!(line.starts_with(r#"{"cmd":"video""#));
         assert_eq!(serde_json::from_str::<PlayerCommand>(&line).unwrap(), cmd);

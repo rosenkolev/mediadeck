@@ -15,14 +15,14 @@ comes next.
 
 - **Bluetooth speaker.** Phones stream over Bluetooth (A2DP, SBC). The board stays hidden until
   you press **Pair new phone**; then it is visible for 2 minutes. Paired phones reconnect at any
-  time.
+  time. Phones that ask are told how late the sound plays, so a video on the phone matches it.
 - **Several outputs.** Jack, HDMI and USB sound cards, alone or in groups that play in sync. Each
   output has its own volume, default volume and delay.
 - **DLNA.** A media player for Home Assistant (text to speech, the media browser) and Music
   Assistant. A phone that was playing pauses, and plays again afterwards.
 - **Photos and video on the TV.** From Home Assistant ("Play on TV" over MQTT) or from a DLNA
-  app. A video with sound pauses the music and gives it back at the end. The TV turns on and
-  switches to the board, and goes back to how it was after.
+  app. A video's sound plays on every output of the TV's group, and pauses the music until the
+  end. The TV turns on and switches to the board, and goes back to how it was after.
 - **TV and receiver (HDMI-CEC).** Every TV, receiver and player on each HDMI port becomes a Home
   Assistant device: power, input, volume, remote buttons, and remote keys as triggers.
 - **Activities.** "Music" turns the receiver on when a phone plays; "All off" turns everything
@@ -33,8 +33,9 @@ comes next.
 - **Modules.** Bluetooth, Sound cards, DLNA, HDMI-CEC, Display and MQTT each turn on and off on
   their own, at once and without a restart.
 - **Leaves other programs alone.** A sound card or HDMI port another program uses is left to it,
-  and the page says so. MediaDeck doesn't switch the Bluetooth adapter on or off unless you turn
-  that option on ([ADR 0005](docs/adr/0005-good-neighbour.md)).
+  and the page says so; a sound card can also be shared with other programs. MediaDeck doesn't
+  switch the Bluetooth adapter on or off unless you turn that option on
+  ([ADR 0005](docs/adr/0005-good-neighbour.md)).
 - **Web page** on port 8780 for everything, with a System page that says what is missing on the
   host and how to fix it.
 

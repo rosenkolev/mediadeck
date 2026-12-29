@@ -143,8 +143,8 @@ const has = (p) => ({ phone: s.phone !== "off" && p.id === s.phoneOn, video: s.v
 const source = (g) => { const h = has(g); return h.phone && s.phone === "playing" ? "phone" : h.video && s.video === "playing" ? "video" : h.phone && h.video ? s.last : h.phone ? "phone" : h.video ? "video" : null; };
 const isPlaying = (g) => { const x = source(g); return !!x && s[x] === "playing"; };
 const picture = () => { const k = screen(); return k === "hdmi2" ? ["off", "Nothing connected"] : !s.tv ? ["off", "TV is off"] : s.video !== "off" ? ["video", "Holiday in Rila.mp4"] : ["off", "Black screen"]; };
-const state = (k) => { const g = playerOf(k); return !v[k + ".on"] ? "off" : k === "hdmi2" ? "no signal" : !g || !isPlaying(g) ? "idle" : source(g) === "video" && k !== screen() ? "silent" : "playing"; };
-const badge = (t) => `<span class="badge ${t === "playing" ? "on" : ""}" ${t === "silent" ? 'title="Video sound plays only on the TV"' : ""}>${t}</span>`;
+const state = (k) => { const g = playerOf(k); return !v[k + ".on"] ? "off" : k === "hdmi2" ? "no signal" : !g || !isPlaying(g) ? "idle" : "playing"; };
+const badge = (t) => `<span class="badge ${t === "playing" ? "on" : ""}">${t}</span>`;
 
 function playing() {
   const all = players();

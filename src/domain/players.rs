@@ -90,6 +90,15 @@ pub fn phones_player(audio: &Audio) -> Option<Player> {
     all.into_iter().nth(chosen)
 }
 
+/// How long a phone's sound takes from the board to the speakers: the outputs' latency and
+/// the longest delay among the outputs phones play on. Phones that ask hold their video back
+/// by this much, so it matches.
+pub fn phone_delay_ms(audio: &Audio) -> u32 {
+    let outputs = phones_player(audio).map(|p| p.outputs).unwrap_or_default();
+    let delay = outputs.iter().filter_map(|d| audio.output(d)).map(|o| o.delay_ms).max().unwrap_or(0);
+    audio.latency_ms + delay
+}
+
 /// The player an HDMI port belongs to. `addresses`: the HDMI address each output learned from
 /// the receiver or TV it played to, by device; `port`: the port's own address, if known.
 pub fn port_player(audio: &Audio, addresses: &HashMap<String, String>, port: Option<&str>) -> Option<Player> {
@@ -255,6 +264,17 @@ mod tests {
             outputs: outputs.iter().map(|d| d.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_phone_hears_the_latency_and_the_longest_delay_of_its_outputs() {
+        let mut a = audio(&["a", "b", "c"]);
+        a.outputs.iter_mut().for_each(|o| o.enabled = true);
+        a.outputs[1].delay_ms = 80;
+        a.outputs[2].delay_ms = 500; // plays on its own
+        a.groups = vec![group("g1", &["a", "b"])];
+        a.phones_play_on = "g1".into();
+        assert_eq!(phone_delay_ms(&a), a.latency_ms + 80);
     }
 
     fn ids(audio: &Audio) -> Vec<String> {

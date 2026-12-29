@@ -14,6 +14,8 @@ define("phones-page", class extends Live {
   render() {
     const sound = store.sound, open = sound.pairing_secs_left > 0, devices = sound.status.devices;
     const many = sound.players.length > 1, b = store.tv && store.saved("b");
+    // The Home Assistant app gets no input devices: phone keys can't work there.
+    const keys = b && !store.problems().some((p) => p.id === "home_assistant_app");
     return html`
       <page-head key="phones">
         ${actButton("pair", open ? "Stop pairing" : "Pair new phone", store.pair, open ? "" : "primary")}
@@ -25,7 +27,7 @@ define("phones-page", class extends Live {
         ${devices.map((d) => html`<phone-item .device=${d}></phone-item>`)}
         <p class="muted" ?hidden=${devices.length}>No paired phones yet.</p>
       </page-card>
-      <page-card heading="Playback and remote" ?hidden=${!many && !b}>
+      <page-card heading="Playback and remote" ?hidden=${!many && !keys}>
         <info-row label="Phones play on" hint="Music from a phone that plays now moves there." ?hidden=${!many}>
           <option-select
             label="Phones play on"
@@ -34,7 +36,7 @@ define("phones-page", class extends Live {
             @pick=${(e) => store.run(store.phonesPlayOn(e.detail))}
           ></option-select>
         </info-row>
-        <info-row label="Phone keys control" hint="With a Bluetooth keyboard app on the phone, its arrow, OK and volume keys work as a TV remote. Volume keys go to the receiver, or to the TV without one." ?hidden=${!b}>
+        <info-row label="Phone keys control" hint="With a Bluetooth keyboard app on the phone, its arrow, OK and volume keys work as a TV remote. Volume keys go to the receiver, or to the TV without one." ?hidden=${!keys}>
           <option-select
             label="Phone keys control"
             .options=${b ? keyOptions() : []}

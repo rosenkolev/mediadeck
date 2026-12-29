@@ -3,7 +3,7 @@
 //!
 //! The player is a child process: it decodes files from the network with large C libraries
 //! and may crash or hang. A crash or a hang restarts it; the music, which never goes through
-//! it, goes on.
+//! it, goes on. A video's sound comes back from it as PCM on a pipe and plays like any source.
 
 use crate::domain::screen::{self, Kind, Media, PlayerCommand, PlayerEvent, ScreenView, State};
 use std::future::Future;
@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, watch};
 /// The output that shows photos and video.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VideoOutput {
-    /// ALSA device of its sound.
+    /// Its ALSA device: the video's sound plays on the player this output is in.
     pub device: String,
     pub name: String,
     /// DRM connector, such as "card0-HDMI-A-1", once learned. None: the first connected one.
@@ -36,12 +36,11 @@ pub type Task = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 pub trait ScreenHost: Send + Sync {
     /// The output set to "Video & Audio", if one is on.
     fn output(&self) -> Option<VideoOutput>;
-    /// Take the sound of the output's player: stop what plays there, pause the phone, and free
-    /// the sound device. Blocks for up to a few seconds.
-    fn take_sound(&self) -> Box<dyn SoundHold>;
-    /// The screen player's volume, 0–100.
-    fn volume(&self) -> u8;
-    /// How much later a video's sound plays than its picture (negative: earlier).
+    /// Take the sound of the output's player: stop what plays there, pause the phone, and play
+    /// what comes from `sound` there instead.
+    fn take_sound(&self, sound: SoundPipe) -> Box<dyn SoundHold>;
+    /// How much later the player should send a video's sound than it shows the picture
+    /// (negative: earlier), so that the two match on the TV.
     fn lip_sync_ms(&self) -> i32 {
         0
     }
@@ -51,10 +50,14 @@ pub trait ScreenHost: Send + Sync {
     fn changed(&self);
 }
 
+/// The pipe the player writes a video's sound to (`screen::SOUND_FD` on its side).
+pub type SoundPipe = Arc<std::fs::File>;
+
 /// A running player process. Dropping the link stops it.
 pub struct PlayerLink {
     pub commands: mpsc::UnboundedSender<PlayerCommand>,
     pub events: mpsc::UnboundedReceiver<PlayerEvent>,
+    pub sound: SoundPipe,
 }
 
 /// Starts the player process.
@@ -89,7 +92,6 @@ enum Request {
     Pause,
     Resume,
     Stop,
-    Volume,
 }
 
 /// No word from the player for this long: it hangs, and is restarted. Longer than the player
@@ -151,13 +153,6 @@ impl Screen {
     /// Nothing to show: a black picture, and the TV goes back as it was.
     pub fn stop(&self) -> Result<(), ScreenError> {
         self.ask(Request::Stop)
-    }
-
-    /// The screen player's volume changed.
-    pub fn volume_changed(&self) {
-        if self.running.load(Ordering::Relaxed) {
-            let _ = self.requests.send(Request::Volume);
-        }
     }
 
     fn ask(&self, request: Request) -> Result<(), ScreenError> {
@@ -456,11 +451,6 @@ impl<'a> Run<'a> {
                 }
             }
             Request::Stop => self.black(None),
-            Request::Volume => {
-                if self.current.as_ref().is_some_and(|m| m.kind == Kind::Video) {
-                    self.send(PlayerCommand::Volume { volume: self.screen.host.volume() });
-                }
-            }
         }
     }
 
@@ -470,13 +460,13 @@ impl<'a> Run<'a> {
         if !screen::takes_sound(media.kind, self.has_audio) {
             self.hold = None;
         } else if self.hold.is_none() {
-            let host = self.screen.host.clone();
-            self.hold = tokio::task::spawn_blocking(move || host.take_sound()).await.ok();
+            let (host, sound) = (self.screen.host.clone(), self.link.sound.clone());
+            self.hold = tokio::task::spawn_blocking(move || host.take_sound(sound)).await.ok();
         }
         self.suspended = false;
-        let audio = self.has_audio.then(|| self.output.device.clone());
-        let (volume, lip_sync_ms) = (self.screen.host.volume(), self.screen.host.lip_sync_ms());
-        self.send(PlayerCommand::Video { uri: media.uri, audio, volume, position_ms, lip_sync_ms });
+        let sound = self.hold.is_some();
+        let lip_sync_ms = self.screen.host.lip_sync_ms();
+        self.send(PlayerCommand::Video { uri: media.uri, sound, position_ms, lip_sync_ms });
     }
 
     /// Nothing shows: black, the sound goes back, and so does the TV.
@@ -608,14 +598,11 @@ mod tests {
         fn output(&self) -> Option<VideoOutput> {
             self.output.lock().unwrap().clone()
         }
-        fn take_sound(&self) -> Box<dyn SoundHold> {
+        fn take_sound(&self, _sound: SoundPipe) -> Box<dyn SoundHold> {
             self.sound_taken.fetch_add(1, Ordering::Relaxed);
             self.sound_held.store(true, Ordering::Relaxed);
             self.sound_lost.store(false, Ordering::Relaxed);
             Box::new(Hold { held: self.sound_held.clone(), lost: self.sound_lost.clone() })
-        }
-        fn volume(&self) -> u8 {
-            30
         }
         fn tv(&self, on: bool) -> Task {
             self.tv.lock().unwrap().push(on);
@@ -685,7 +672,7 @@ mod tests {
                     }
                 }
             });
-            Ok(PlayerLink { commands, events })
+            Ok(PlayerLink { commands, events, sound: Arc::new(std::fs::File::open("/dev/null")?) })
         }
     }
 
@@ -743,8 +730,7 @@ mod tests {
             video,
             Some(PlayerCommand::Video {
                 uri: "http://ha/Video?token=x".into(),
-                audio: Some("hdmi0".into()),
-                volume: 30,
+                sound: true,
                 position_ms: 0,
                 lip_sync_ms: 0
             })
@@ -790,7 +776,7 @@ mod tests {
         settle().await;
         assert_eq!(screen.view().state, State::Playing);
         assert_eq!(host.sound_taken.load(Ordering::Relaxed), 0);
-        assert!(fake.told.lock().unwrap().iter().any(|c| matches!(c, PlayerCommand::Video { audio: None, .. })));
+        assert!(fake.told.lock().unwrap().iter().any(|c| matches!(c, PlayerCommand::Video { sound: false, .. })));
         fake.says(PlayerEvent::Decoder { name: "v4l2slh264dec".into() });
         settle().await;
         assert_eq!(screen.view().decoder.as_deref(), Some("v4l2slh264dec"), "the System page shows the decoder");

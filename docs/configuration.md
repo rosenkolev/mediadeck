@@ -65,6 +65,16 @@ off opens no device and its parts of the page are hidden.
 | `mixer` | Empty: software volume. `auto` or a control name (such as `DAC`): the card's hardware mixer |
 | `use_for` | `audio`: sound only. `video`: photos and video show on its screen and its sound plays here (one output at most). `control`: plays nothing, only its TV or receiver is controlled |
 | `lip_sync_ms` | The output set to `video`: its videos' sound plays this much later than the picture, -1000 to 1000 (negative: earlier). From the next video |
+| `share` | Share the card with other programs through ALSA dmix, instead of holding it while it plays and for 10 s after. Only for a card's device (`hw:` or `plughw:`) |
+
+A video's sound plays on every output of the player that the `video` output is in: the output
+alone, or its whole group, with that player's volume. The picture waits for the sound by
+`latency_ms` and the output's `delay_ms`, so `lip_sync_ms` only has to make up for the TV.
+
+A shared card mixes with programs on the host and in other containers when they use ALSA dmix
+too, and MediaDeck has the host's shared memory (`ipc: host`, as in
+[compose.yaml](../deploy/compose.yaml)). The host's programs must let others join: put
+`defaults.pcm.ipc_perm 0666` in the host's `/etc/asound.conf`, as the image does.
 
 Only plain ALSA device and mixer names are accepted; ALSA configuration strings, which could
 run programs, are refused.

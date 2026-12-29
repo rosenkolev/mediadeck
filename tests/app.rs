@@ -458,6 +458,20 @@ fn the_volume_changes_what_the_card_plays() {
 }
 
 #[test]
+fn a_phone_is_told_how_late_the_sound_plays() {
+    let deck = Deck::start("phone-delay", Overrides::default());
+    let mut page = deck.json("/api/config");
+    page["latency_ms"] = 250.into();
+    page["outputs"][0]["delay_ms"] = 120.into();
+    assert_eq!(deck.put_json("/api/config", page).0, 200);
+    deck.pair(PIXEL, "Pixel 9");
+    deck.phones.play(PIXEL);
+    tv_when("the phone hears it, to hold its video back", || {
+        deck.phones.asked().contains(&format!("{PIXEL} delay 370 ms"))
+    });
+}
+
+#[test]
 fn a_group_plays_the_same_on_its_cards() {
     let deck = Deck::start("group-plays", Overrides::default());
     deck.outputs(&[JACK, USB]);
@@ -468,6 +482,18 @@ fn a_group_plays_the_same_on_its_cards() {
     deck.phones.play(PIXEL);
     deck.cards_when("both cards play", |c| c.level(JACK) > AUDIBLE && c.level(USB) > AUDIBLE);
     assert!(!deck.cards.is_open(DEFAULT_CARD), "the default card is not an output");
+}
+
+#[test]
+fn a_shared_card_plays_while_another_program_uses_it() {
+    let deck = Deck::start("shared-card", Overrides::default());
+    let mut page = deck.json("/api/config");
+    page["outputs"] = serde_json::json!([{ "device": JACK, "name": "Jack", "enabled": true, "share": true }]);
+    assert_eq!(deck.put_json("/api/config", page).0, 200);
+    deck.cards.hold(JACK, true);
+    deck.pair(PIXEL, "Pixel 9");
+    deck.phones.play(PIXEL);
+    deck.cards_when("the phone plays on it anyway", |c| c.level(JACK) > AUDIBLE);
 }
 
 #[test]
@@ -953,13 +979,28 @@ fn a_photo_shows_next_to_the_music_and_a_video_with_sound_pauses_the_phone() {
     deck.state_when("the video plays with the sound", |s| s["screen"]["state"] == "playing" && s["source"] == "video");
     assert!(deck.phones.asked().contains(&format!("{PIXEL} pause")), "{:?}", deck.phones.asked());
     let told = deck.player.told();
-    assert!(told.iter().any(|c| c.contains(r#""cmd":"video""#) && c.contains(r#""audio":"default""#)), "{told:?}");
+    assert!(told.iter().any(|c| c.contains(r#""cmd":"video""#) && c.contains(r#""sound":true"#)), "{told:?}");
+    deck.cards_when("the video's sound plays", |c| c.level(DEFAULT_CARD) > AUDIBLE);
 
     deck.player.end_video();
     deck.state_when("the screen is black again", |s| s["screen"]["state"] == "black");
     deck.state_when("the phone plays again", |s| s["source"] == "bluetooth");
     assert!(deck.phones.asked().contains(&format!("{PIXEL} play")));
     tv_when("the TV goes back to standby", || !tv.tv_on());
+}
+
+#[test]
+fn a_videos_sound_plays_on_every_output_of_its_group() {
+    let deck = Deck::start("screen-group", Overrides::default());
+    deck.outputs(&[DEFAULT_CARD, JACK]);
+    let group = serde_json::json!({ "name": "Living room", "default_volume": 60, "outputs": [DEFAULT_CARD, JACK] });
+    assert_eq!(deck.send_json("POST", "/api/groups", group).0, 200);
+    video_output(&deck);
+    assert_eq!(show(&deck, "http://ha.local/media/film.mp4"), NO_CONTENT);
+    deck.state_when("the video plays with the sound", |s| s["screen"]["state"] == "playing" && s["source"] == "video");
+    deck.cards_when("both cards play it", |c| c.level(DEFAULT_CARD) > AUDIBLE && c.level(JACK) > AUDIBLE);
+    deck.player.end_video();
+    deck.cards_when("the sound ends with the video", |c| c.level(JACK) < AUDIBLE);
 }
 
 #[test]
@@ -1139,6 +1180,9 @@ fn a_module_turned_off_leaves_its_home_assistant_entities_unavailable() {
         serde_json::from_str::<serde_json::Value>(&state).unwrap_or_default()["modules"][module].clone()
     };
     tv_when("Bluetooth runs", || running("bluetooth") == true);
+    tv_when("the pairing switch is announced", || {
+        !broker.retained_topics("homeassistant/switch/+/pairing_switch/config").is_empty()
+    });
     let topic = &broker.retained_topics("homeassistant/switch/+/pairing_switch/config")[0];
     let config: serde_json::Value = serde_json::from_str(&broker.retained(topic).unwrap()).unwrap();
     assert_eq!(config["availability_mode"], "all");

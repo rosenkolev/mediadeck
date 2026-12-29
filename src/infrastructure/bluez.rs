@@ -338,6 +338,8 @@ async fn session(parts: &Parts, rx: &mut mpsc::UnboundedReceiver<Command>, first
     } else {
         audio.solve("adapter");
     }
+    let discovering = get_prop(&conn, &adapter, IF_ADAPTER, "Discovering").await.ok().and_then(|v| v_bool(&v));
+    scanning(audio.as_ref(), discovering == Some(true));
     // The Bluetooth name belongs to the adapter (BlueZ keeps it); the app only shows it and
     // changes it when asked.
     if let Some(alias) = get_prop(&conn, &adapter, IF_ADAPTER, "Alias").await.ok().and_then(|v| v_str(&v)) {
@@ -353,6 +355,8 @@ async fn session(parts: &Parts, rx: &mut mpsc::UnboundedReceiver<Command>, first
     props.insert("UUID", Variant::from(A2DP_SINK_UUID));
     props.insert("Codec", Variant::U8(0)); // SBC
     props.insert("Capabilities", Variant::from(sbc_capabilities(cfg.bluetooth.max_bitpool)));
+    // Phones may ask how late the sound plays, and hold their video back to match.
+    props.insert("DelayReporting", Variant::Bool(true));
     call(&conn, &adapter, "org.bluez.Media1", "RegisterEndpoint", &(ObjectPath::try_from(ENDPOINT_PATH)?, props))
         .await?;
 
@@ -545,6 +549,9 @@ impl Session<'_> {
                         } else if changed.get("Powered").and_then(v_bool) == Some(true) {
                             self.audio.solve("adapter");
                         }
+                        if let Some(on) = changed.get("Discovering").and_then(v_bool) {
+                            scanning(self.audio.as_ref(), on);
+                        }
                     }
                     _ => {}
                 }
@@ -644,6 +651,11 @@ impl Session<'_> {
                     return;
                 };
                 let (stop, prev) = self.audio.play(&addr, fd.into(), read_mtu as usize);
+                // In tenths of a millisecond. Phones that don't ask, and older BlueZ, refuse it.
+                let delay = (self.audio.delay_ms() * 10).min(u32::from(u16::MAX)) as u16;
+                if let Err(e) = set_prop(&self.conn, path, IF_TRANSPORT, "Delay", Variant::U16(delay)).await {
+                    log::debug!("{addr} takes no delay report: {e}");
+                }
                 if let Some(t) = self.transports.get_mut(path) {
                     t.stop = Some(stop);
                 }
@@ -968,6 +980,29 @@ fn v_dict(v: &OwnedVariant) -> HashMap<String, String> {
 /// "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF" → "AA:BB:CC:DD:EE:FF"
 pub fn addr_of(path: &str) -> String {
     path.rsplit('/').find(|s| s.starts_with("dev_")).map(|s| s[4..].replace('_', ":")).unwrap_or_default()
+}
+
+/// The adapter scans for devices. MediaDeck never scans (ADR 0005), so another program does:
+/// often Home Assistant's Bluetooth integration. Scanning takes radio time from the phone's
+/// sound.
+fn scanning(audio: &dyn PhoneAudio, on: bool) {
+    if !on {
+        return audio.solve("scanning");
+    }
+    audio.report(
+        Problem::new(
+            "scanning",
+            Level::Info,
+            "Another program scans for Bluetooth devices",
+            "A program on the host searches for Bluetooth devices with the adapter MediaDeck uses, \
+             often Home Assistant's Bluetooth integration. Phone sound can stutter while it scans.",
+        )
+        .fix(&[
+            "# give one of them its own adapter (a USB dongle), then set BT_ADAPTER=hci1",
+            "# or in Home Assistant: Bluetooth integration > Configure > passive scanning",
+        ])
+        .help("another-program-scans-for-bluetooth-devices"),
+    );
 }
 
 /// The adapter is off. MediaDeck doesn't switch it on: that is the host's choice (ADR 0005).

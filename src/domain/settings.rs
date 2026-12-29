@@ -164,6 +164,8 @@ pub struct Output {
     /// Videos on this output: their sound plays this much later (negative: earlier), to match
     /// a TV that shows the picture late.
     pub lip_sync_ms: i32,
+    /// Share the card with other programs through ALSA's dmix, instead of holding it alone.
+    pub share: bool,
 }
 
 /// The Display Module: photos and video on one HDMI output, through the player process.
@@ -311,6 +313,7 @@ impl Default for Output {
             mixer: String::new(),
             use_for: "audio".into(),
             lip_sync_ms: 0,
+            share: false,
         }
     }
 }
@@ -467,6 +470,11 @@ impl Output {
         self.enabled && self.use_for != "control"
     }
 
+    /// The ALSA device as it is opened: through dmix when shared and it names a card.
+    pub fn pcm_name(&self) -> String {
+        shared_pcm(&self.device).filter(|_| self.share).unwrap_or_else(|| self.device.clone())
+    }
+
     /// Same output, ignoring what changes live without reopening the device.
     pub fn same_device_setup(&self, other: &Output) -> bool {
         let live = |o: &Output| Output { volume: 0, default_volume: 0, name: String::new(), ..o.clone() };
@@ -511,6 +519,20 @@ pub fn safe_alsa_device(s: &str) -> bool {
     s.len() <= MAX_ALSA_DEVICE_LEN
         && ALSA_PLUGINS.contains(&plugin)
         && args.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:=,".contains(c))
+}
+
+/// A card's device opened through dmix, which mixes it with other programs that open the card
+/// the same way; plug converts the rate and format to dmix's. "plughw:CARD=x,DEV=0" →
+/// "plug:'dmix:CARD=x,DEV=0'". None: not a card's device (`default`, `pulse`...).
+pub fn shared_pcm(device: &str) -> Option<String> {
+    let args = device.strip_prefix("plughw:").or_else(|| device.strip_prefix("hw:"))?;
+    Some(format!("plug:'dmix:{args}'"))
+}
+
+/// The card's device of a shared one: "plug:'dmix:CARD=x,DEV=0'" → "plughw:CARD=x,DEV=0".
+pub fn unshared_pcm(name: &str) -> Option<String> {
+    let args = name.strip_prefix("plug:'dmix:")?.strip_suffix('\'')?;
+    Some(format!("plughw:{args}"))
 }
 
 /// A plain mixer control name such as `DAC` or `Headphone Mixer`.
@@ -605,6 +627,17 @@ fn keep<T: Clone, U>(field: &mut T, saved: &T, overridden: &Option<U>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shared_output_opens_its_card_through_dmix() {
+        let mut o = Output { device: "plughw:CARD=Jack,DEV=0".into(), ..Default::default() };
+        assert_eq!(o.pcm_name(), "plughw:CARD=Jack,DEV=0");
+        o.share = true;
+        assert_eq!(o.pcm_name(), "plug:'dmix:CARD=Jack,DEV=0'");
+        assert_eq!(unshared_pcm(&o.pcm_name()).as_deref(), Some("plughw:CARD=Jack,DEV=0"));
+        o.device = "default".into();
+        assert_eq!(o.pcm_name(), "default", "not a card's device: as it is");
+    }
 
     #[test]
     fn alsa_names() {

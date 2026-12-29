@@ -1,11 +1,18 @@
 //! A player without GStreamer, for the whole-app tests and the demo: it answers like the real
-//! one and keeps what it was told.
+//! one and keeps what it was told. A video with sound sends a tone on the sound pipe.
 
 use crate::application::screen::{PlayerLink, PlayerProcess, VideoOutput};
-use crate::domain::screen::{PlayerCommand, PlayerEvent};
+use crate::domain::screen::{PlayerCommand, PlayerEvent, SOUND_CHANNELS, SOUND_RATE};
+use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
+
+const TONE_HZ: f32 = 440.0;
+const TONE_AMPLITUDE: f32 = 8000.0;
+const CHUNK: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Default)]
 pub struct FakePlayer(Arc<Inner>);
@@ -65,9 +72,14 @@ impl PlayerProcess for FakePlayer {
         *self.0.crash.lock().unwrap() = Some(crash);
         *self.0.inject.lock().unwrap() = Some(inject);
         let _ = told.send(PlayerEvent::Ready { decoders: vec!["fakedec".into()] });
+        let (sound, sound_in) = super::process::pipe()?;
+        let (sounding, alive) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+        let (tone_on, tone_alive) = (sounding.clone(), alive.clone());
+        std::thread::spawn(move || send_tone(sound_in, &tone_on, &tone_alive));
         let inner = self.0.clone();
         tokio::spawn(async move {
             let mut position_ms = 0;
+            let mut video_sound = false;
             loop {
                 let command = tokio::select! {
                     c = wanted.recv() => match c { Some(c) => c, None => break },
@@ -79,6 +91,18 @@ impl PlayerProcess for FakePlayer {
                 };
                 if command != PlayerCommand::Ping {
                     inner.told.lock().unwrap().push(serde_json::to_string(&command).unwrap_or_default());
+                }
+                match &command {
+                    PlayerCommand::Video { sound, .. } => {
+                        video_sound = *sound;
+                        sounding.store(*sound, Ordering::Relaxed);
+                    }
+                    PlayerCommand::Resume => sounding.store(video_sound, Ordering::Relaxed),
+                    PlayerCommand::Pause
+                    | PlayerCommand::Suspend
+                    | PlayerCommand::Black
+                    | PlayerCommand::Photo { .. } => sounding.store(false, Ordering::Relaxed),
+                    _ => {}
                 }
                 let reply = match command {
                     PlayerCommand::Probe { uri } => Some(PlayerEvent::Probed {
@@ -101,7 +125,38 @@ impl PlayerProcess for FakePlayer {
                     let _ = told.send(reply);
                 }
             }
+            alive.store(false, Ordering::Relaxed);
         });
-        Ok(PlayerLink { commands, events })
+        Ok(PlayerLink { commands, events, sound: Arc::new(sound) })
+    }
+}
+
+/// A 440 Hz tone as the real player sends a video's sound, in real time, while `sounding`.
+/// Never blocks: what MediaDeck doesn't read in time is lost, as a full pipe would stall a
+/// real player instead.
+fn send_tone(mut pipe: std::fs::File, sounding: &AtomicBool, alive: &AtomicBool) {
+    // SAFETY: sets a flag on a descriptor this function owns.
+    unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    let frames = (SOUND_RATE as usize * CHUNK.as_millis() as usize) / 1000;
+    let step = TONE_HZ * std::f32::consts::TAU / SOUND_RATE as f32;
+    let mut phase = 0f32;
+    while alive.load(Ordering::Relaxed) {
+        if sounding.load(Ordering::Relaxed) {
+            let mut bytes = Vec::with_capacity(frames * SOUND_CHANNELS as usize * 2);
+            for _ in 0..frames {
+                let value = ((phase.sin() * TONE_AMPLITUDE) as i16).to_le_bytes();
+                for _ in 0..SOUND_CHANNELS {
+                    bytes.extend(value);
+                }
+                phase = (phase + step) % std::f32::consts::TAU;
+            }
+            // 20 ms is less than PIPE_BUF: written whole or not at all.
+            if let Err(e) = pipe.write(&bytes) {
+                if e.kind() != std::io::ErrorKind::WouldBlock {
+                    return; // MediaDeck stopped reading for good
+                }
+            }
+        }
+        std::thread::sleep(CHUNK);
     }
 }

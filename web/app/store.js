@@ -185,7 +185,7 @@ export const store = (() => {
     if (!fresh()) return;
     // The cards of the board that are not outputs yet, so they can be turned on.
     for (const c of cardList) {
-      if (!a.outputs.some((o) => o.device === c.id)) a.outputs.push({ device: c.id, name: c.name, enabled: false, delay_ms: 0, volume: LIMITS.volume, default_volume: LIMITS.volume, mixer: "", use_for: "audio", lip_sync_ms: 0 });
+      if (!a.outputs.some((o) => o.device === c.id)) a.outputs.push({ device: c.id, name: c.name, enabled: false, delay_ms: 0, volume: LIMITS.volume, default_volume: LIMITS.volume, mixer: "", use_for: "audio", lip_sync_ms: 0, share: false });
     }
     const other = !same(cardList, board.cards);
     board.cards = cardList;

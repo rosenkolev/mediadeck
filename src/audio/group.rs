@@ -498,7 +498,7 @@ fn writer(
             drop(buf);
             ring.cv.notify_all();
             if Instant::now() >= retry_at {
-                match app.cards.open(&cfg.device, rate, channels, latency_ms) {
+                match app.cards.open(&cfg.pcm_name(), rate, channels, latency_ms) {
                     Ok(o) => {
                         log::info!("output {} open: {rate} Hz, {channels} ch", cfg.device);
                         // Delay line: silence ahead of the audio.

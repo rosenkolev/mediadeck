@@ -26,4 +26,7 @@ pub trait PhoneAudio: Send + Sync {
     fn solve(&self, id: &str);
     /// Run the setup checks now, to explain a problem.
     fn check_setup(&self);
+    /// How long a phone's sound takes to reach the speakers, told to phones that ask (A2DP
+    /// delay reporting), so their video matches.
+    fn delay_ms(&self) -> u32;
 }

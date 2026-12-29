@@ -16,7 +16,7 @@ HDMI, and TV and receiver control over HDMI-CEC. It runs on any Linux board or P
 - The speaker and TV control work on boards without a screen too.
 
 **Not in version 1:** Immich (see [Modules and Plugins](#modules-and-plugins)), Chromecast, AirPlay, FCast, Miracast, web pages on the TV (ImmichFrame, Home
-Assistant dashboards), video sound on the jack, and more than one screen.
+Assistant dashboards), and more than one screen.
 
 ## Design
 
@@ -78,15 +78,17 @@ These hold on one player. Players do not affect each other.
 | Anything | Announcement | Other sound waits, then resumes; the picture stays |
 | Anything | Paused by the user | Nothing resumes by itself |
 
-The latest user action gets the sound. Photos never ask for it. In version 1 video sound plays only
-on the TV: other outputs in its group are silent during a video.
+The latest user action gets the sound. Photos never ask for it. A video's sound plays on every
+output of the TV output's player, like any other source.
 
 ### Sharing one HDMI port
 
-- **Sound (version 1):** the core closes the HDMI sound device, then the player opens it. It knows the
-  delay of the device it plays on, so picture and sound stay in sync. A player keeps a
-  device open for 10 s of silence (`LINGER` in `group.rs`); this handover needs an immediate
-  close.
+- **Sound:** the player never opens a sound card. It sends a video's sound to the core as PCM
+  (48 kHz, stereo) on a pipe, and the core plays it on the player's outputs, as it plays a phone.
+  The cards stay open from the music to the video and back, and the group's outputs stay in
+  sync. The player holds the picture back by the core's buffer (`latency_ms`) and the output's
+  delay, so lips match; `lip_sync_ms` makes up for the TV. No sound server is needed in the
+  image.
 - **Picture:** the player holds the display all the time. HDMI sound travels inside the video signal, so
   while music plays there the resolution must not change and the signal must not stop. "Screen
   off" means a black picture.
@@ -466,16 +468,19 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   mode answering EBUSY, mean another program uses it. The port then shows "used by another
   program", clears nothing, and looks again every minute or when its adapter comes back. The
   `FakeTv` can be held by another program for the tests. The PulseAudio hint suggests unloading
-  its module or a second adapter, not removing the package.
-
-Still open:
-
-- **Give way to other programs** ([ADR 0005](adr/0005-good-neighbour.md)): "Share with other
-  programs" (dmix) on an Output, and the hint when another program scans for BLE devices on the
-  same adapter.
-- **Home Assistant app limits:** the Supervisor gives an app no input devices and a fixed device
-  list. In the app, phone keys don't work and discovery can't add devices that are plugged in
-  later.
+  its module or a second adapter, not removing the package. An Output can be shared with other
+  programs (`share`: the card opens through ALSA dmix; the image lets any user join, and the
+  compose file shares the host's IPC). When the adapter scans for devices, another program does
+  it, and System says so, with passive scanning in Home Assistant or a second adapter as the fix.
+- **Video sound through the core.** The player sends a video's sound as PCM on a pipe (fd 3) and
+  the core plays it on the player's outputs (`audio/video_sound.rs`), so it plays on a whole
+  group, with its volume. The player holds the picture back by the core's buffer.
+- **Bluetooth delay reporting.** The A2DP endpoint offers delay reporting, and each phone that
+  streams is told the outputs' latency plus the longest delay of the outputs it plays on, so a
+  video on the phone matches the speaker.
+- **Home Assistant app limits.** The Supervisor gives an app no input devices and a fixed device
+  list, which the app can't change: System says that devices plugged in later need a restart of
+  the app, and the page doesn't offer phone keys there.
 
 Target shape ([ADR 0001](adr/0001-layers-and-module-handles.md)): micro-modules, each with
 one handle and black-box tests, and hardware behind real and fake adapters.
@@ -573,9 +578,7 @@ row of the rules table works on the board, and killing the player does not stop 
 ### Later
 
 Plugins, with Immich first; a "process" Source that runs a program and reads its sound, as
-Snapcast does, for Spotify Connect (librespot) and AirPlay (shairport-sync) without Plugins; FCast; AirPlay through UxPlay; a web page mode in its own container (Chromium in Cage); video
-sound on every output, by giving the player a PulseAudio socket into the mixer; Bluetooth delay
-reporting, so a video playing on the phone matches the speaker.
+Snapcast does, for Spotify Connect (librespot) and AirPlay (shairport-sync) without Plugins; FCast; AirPlay through UxPlay; a web page mode in its own container (Chromium in Cage).
 
 ## Risks
 

@@ -1,8 +1,8 @@
-//! What the screen needs from the rest of MediaDeck: the video output, its sound, its volume,
-//! and the TV on its HDMI port.
+//! What the screen needs from the rest of MediaDeck: the video output, its sound, and the TV
+//! on its HDMI port.
 
 use crate::application::activities::DeviceControls;
-use crate::application::screen::{ScreenHost, SoundHold, Task, VideoOutput};
+use crate::application::screen::{ScreenHost, SoundHold, SoundPipe, Task, VideoOutput};
 use crate::audio::app::App;
 use crate::domain::screen::{self, TV_OWNER, TV_SESSION};
 use std::sync::Arc;
@@ -26,16 +26,15 @@ impl ScreenHost for Host {
         Some(VideoOutput { device: o.device.clone(), name: o.name.clone(), connector })
     }
 
-    fn take_sound(&self) -> Box<dyn SoundHold> {
-        crate::audio::video_sound::take(&self.app, &self.device())
+    fn take_sound(&self, sound: SoundPipe) -> Box<dyn SoundHold> {
+        crate::audio::video_sound::take(&self.app, &self.device(), sound)
     }
 
-    fn volume(&self) -> u8 {
-        crate::audio::video_sound::volume(&self.app, &self.device())
-    }
-
+    /// The sound reaches the TV's speakers the outputs' latency (and this output's delay)
+    /// after the player sends it: the player sends it that much earlier.
     fn lip_sync_ms(&self) -> i32 {
-        self.app.cfg().audio.video_output().map_or(0, |o| o.lip_sync_ms)
+        let cfg = self.app.cfg();
+        cfg.audio.video_output().map_or(0, |o| o.lip_sync_ms - (cfg.audio.latency_ms + o.delay_ms) as i32)
     }
 
     fn tv(&self, on: bool) -> Task {

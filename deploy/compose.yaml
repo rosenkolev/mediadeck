@@ -6,6 +6,9 @@ services:
     restart: unless-stopped
     # Host network: Home Assistant and Music Assistant find the DLNA player (SSDP).
     network_mode: host
+    # The host's shared memory: an output set to "Share with other programs" (ALSA dmix) mixes
+    # with programs on the host and in other containers.
+    ipc: host
     devices:
       - /dev/snd:/dev/snd
     # The host's /dev, read-only: every HDMI-CEC adapter (/dev/cecN) is found at start.

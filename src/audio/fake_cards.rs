@@ -4,6 +4,7 @@
 
 use crate::audio::cards::{HardwareVolume, Link, Pcm, SoundCards};
 use crate::audio::output::OutputDevice;
+use crate::domain::settings::unshared_pcm;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -63,7 +64,8 @@ impl FakeCards {
         self.inner.played.lock().unwrap().get(device).is_some_and(|p| p.open)
     }
 
-    /// Another program holds the card (or lets it go): opening it fails as busy.
+    /// Another program holds the card (or lets it go): opening it fails as busy, unless it is
+    /// opened shared (dmix).
     pub fn hold(&self, device: &str, held: bool) {
         let mut set = self.inner.held.lock().unwrap();
         if held {
@@ -99,6 +101,9 @@ impl SoundCards for FakeCards {
 
     fn open(&self, device: &str, rate: u32, channels: u32, latency_ms: u32) -> Result<Box<dyn Pcm>, String> {
         self.probe(device).map_err(|errno| std::io::Error::from_raw_os_error(errno).to_string())?;
+        // Shared: it plays on the card itself.
+        let card = unshared_pcm(device);
+        let device = card.as_deref().unwrap_or(device);
         let window = rate as usize * channels as usize / LEVEL_WINDOW_DIVISOR;
         let mut played = self.inner.played.lock().unwrap();
         let p = played.entry(device.to_string()).or_default();
@@ -125,6 +130,9 @@ impl SoundCards for FakeCards {
     }
 
     fn probe(&self, device: &str) -> Result<(), i32> {
+        if let Some(card) = unshared_pcm(device) {
+            return if self.known(&card) { Ok(()) } else { Err(libc::ENOENT) };
+        }
         if !self.known(device) {
             Err(libc::ENOENT)
         } else if self.held(device) {

@@ -1,10 +1,14 @@
 //! The real player: the `mediadeck-player` program as a child process, spoken to in JSON lines
-//! on its stdin and stdout. Its stderr goes to the log.
+//! on its stdin and stdout. Its stderr goes to the log, and a video's sound comes back on a
+//! pipe that the player has as file descriptor 3.
 
 use crate::application::screen::{PlayerLink, PlayerProcess, VideoOutput};
-use crate::domain::screen::{PlayerCommand, PlayerEvent};
+use crate::domain::screen::{PlayerCommand, PlayerEvent, SOUND_FD};
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
@@ -49,8 +53,27 @@ impl PlayerProcess for ChildPlayer {
         if let Some(connector) = &output.connector {
             command.arg("--connector").arg(connector);
         }
+        let (sound, sound_in) = pipe()?;
+        let write_end = sound_in.as_raw_fd();
+        // SAFETY: only async-signal-safe calls between fork and exec. dup2 leaves the new
+        // descriptor open across exec; when the pipe already is fd 3, clear its close-on-exec.
+        unsafe {
+            command.pre_exec(move || {
+                let done = if write_end == SOUND_FD {
+                    libc::fcntl(SOUND_FD, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(write_end, SOUND_FD)
+                };
+                if done < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut child =
             command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true).spawn()?;
+        // Only the player writes: the pipe ends when it does.
+        drop(sound_in);
         let mut stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("no stdout"))?;
         if let Some(stderr) = child.stderr.take() {
@@ -91,8 +114,20 @@ impl PlayerProcess for ChildPlayer {
             // Stopped, or no longer wanted: it ends either way.
             let _ = child.kill().await;
         });
-        Ok(PlayerLink { commands, events })
+        Ok(PlayerLink { commands, events, sound: Arc::new(sound) })
     }
+}
+
+/// A pipe, both ends closed on exec: (read end, write end).
+pub fn pipe() -> std::io::Result<(File, File)> {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors pipe2 writes.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just opened and belong to nothing else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    Ok((File::from(read), File::from(write)))
 }
 
 /// The line with every URL's query string cut off: GStreamer's errors name the whole URL,

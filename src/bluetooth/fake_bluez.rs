@@ -275,6 +275,8 @@ impl Session {
         let flag = sending.clone();
         std::thread::spawn(move || send_tone(&phone_end, &flag));
         let (sound, previous) = self.parts.audio.play(address, board_end.into(), MTU);
+        let delay = self.parts.audio.delay_ms();
+        self.ask(address, &format!("delay {delay} ms"));
         if let Some(old) = previous.filter(|p| p.source == Source::Bluetooth).and_then(|p| p.device) {
             if old != address {
                 self.ask(&old, "pause");
