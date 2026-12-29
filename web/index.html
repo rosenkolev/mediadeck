@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<!-- MediaDeck: one page for the sound and the TV. Its components are under app/, built with Lit
+     (app/lit.js); main.js starts it. Paths are relative: Home Assistant ingress adds a prefix. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>MediaDeck</title>
+<style>
+  /* The colors and text sizes; the components' own styles are in app/. */
+  :root { color-scheme: light dark;
+    --fs-xs: 11px; --fs-s: 12px; --fs-code: 12.5px; --fs-m: 13px; --fs-l: 14px; --fs-body: 15px; --fs-xl: 16px; --fs-2xl: 20px; --fs-3xl: 24px;
+    --bg: #f4f5f7; --card: #fff; --text: #1c2024; --muted: #60646c; --line: #e4e5e9; --soft: #eff0f3; --accent: #0d74ce; --accent-soft: #e6f1fd; --on-accent: #fff; --ok: #218358; --ok-soft: #e3f5ec; --warn: #ab6400; --warn-soft: #fff6dc; --shadow: 0 1px 2px rgba(16,24,40,.05); }
+  @media (prefers-color-scheme: dark) { :root {
+    --bg: #0f1012; --card: #18191b; --text: #edeef0; --muted: #a0a3a9; --line: #2b2e33; --soft: #222428; --accent: #70b8ff; --accent-soft: #12263b; --on-accent: #08182a; --ok: #3dd68c; --ok-soft: #0f2a1d; --warn: #ffca16; --warn-soft: #2b2306; --shadow: none; } }
+  body { margin: 0; font: var(--fs-body)/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
+</style>
+<script type="module" src="app/main.js"></script>
+</head>
+<body>
+<media-deck></media-deck>
+</body>
+</html>
