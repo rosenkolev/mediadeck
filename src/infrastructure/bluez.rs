@@ -323,39 +323,26 @@ async fn session(parts: &Parts, rx: &mut mpsc::UnboundedReceiver<Command>, first
                 format!("Bluetooth adapter {} not found", cfg.bluetooth.adapter),
                 format!("The host has {}.", others.join(", ")),
             )
-            .fix_owned(vec![format!("# set BT_ADAPTER={} (or \"adapter\" in config.json)", others[0])])
+            .fix_owned(vec![format!("# set BT_ADAPTER={} (or bluetooth.adapter in settings.json)", others[0])])
         };
         audio.report(p.help("bluez-not-reachable-or-no-adapter"));
         bluetooth.set_adapter(Adapter { bluez: true, ..Default::default() });
         return Err(zbus::Error::Failure(format!("adapter {adapter} not found")));
     }
 
-    // Adapter: powered, hidden, named.
+    // The adapter's power is the host's (ADR 0005): an adapter that is off is reported, and
+    // phones connect once something on the host switches it on.
     let powered = get_prop(&conn, &adapter, IF_ADAPTER, "Powered").await.ok().and_then(|v| v_bool(&v));
     if powered == Some(false) {
-        if let Err(e) = set_prop(&conn, &adapter, IF_ADAPTER, "Powered", Variant::Bool(true)).await {
-            audio.report(
-                Problem::new(
-                    "adapter",
-                    Level::Error,
-                    "The Bluetooth adapter cannot be switched on",
-                    format!("{e}. It is usually blocked by rfkill."),
-                )
-                .fix(&["sudo rfkill unblock bluetooth", "bluetoothctl power on"])
-                .help("bluez-not-reachable-or-no-adapter"),
-            );
-            bluetooth.set_adapter(Adapter { bluez: true, ..Default::default() });
-            return Err(e);
-        }
+        audio.report(switched_off());
+    } else {
+        audio.solve("adapter");
     }
-    audio.solve("adapter");
     // The Bluetooth name belongs to the adapter (BlueZ keeps it); the app only shows it and
     // changes it when asked.
     if let Some(alias) = get_prop(&conn, &adapter, IF_ADAPTER, "Alias").await.ok().and_then(|v| v_str(&v)) {
         set_name(settings, bluetooth, alias);
     }
-    set_prop(&conn, &adapter, IF_ADAPTER, "Discoverable", Variant::Bool(false)).await?;
-    set_prop(&conn, &adapter, IF_ADAPTER, "Pairable", Variant::Bool(false)).await?;
     let address =
         get_prop(&conn, &adapter, IF_ADAPTER, "Address").await.ok().and_then(|v| v_str(&v)).unwrap_or_default();
 
@@ -554,15 +541,7 @@ impl Session<'_> {
                         // Off while the pairing window opens: our own restart of the adapter.
                         let pairing = self.bluetooth.pairing_open(now());
                         if changed.get("Powered").and_then(v_bool) == Some(false) && !pairing {
-                            self.audio.report(
-                                Problem::new(
-                                    "adapter",
-                                    Level::Error,
-                                    "Bluetooth is switched off",
-                                    "Something on the host switched the Bluetooth adapter off.",
-                                )
-                                .fix(&["bluetoothctl power on", "# or restart this app"]),
-                            );
+                            self.audio.report(switched_off());
                         } else if changed.get("Powered").and_then(v_bool) == Some(true) {
                             self.audio.solve("adapter");
                         }
@@ -854,7 +833,8 @@ impl Session<'_> {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "PairableTimeout", Variant::U32(0)).await;
+        // Both end on their own, so a crash doesn't leave the adapter open to pairing.
+        let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "PairableTimeout", Variant::U32(secs as u32)).await;
         let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "DiscoverableTimeout", Variant::U32(secs as u32)).await;
         let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Pairable", Variant::Bool(true)).await;
         let _ = set_prop(&self.conn, &self.adapter, IF_ADAPTER, "Discoverable", Variant::Bool(true)).await;
@@ -988,6 +968,18 @@ fn v_dict(v: &OwnedVariant) -> HashMap<String, String> {
 /// "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF" → "AA:BB:CC:DD:EE:FF"
 pub fn addr_of(path: &str) -> String {
     path.rsplit('/').find(|s| s.starts_with("dev_")).map(|s| s[4..].replace('_', ":")).unwrap_or_default()
+}
+
+/// The adapter is off. MediaDeck doesn't switch it on: that is the host's choice (ADR 0005).
+fn switched_off() -> Problem {
+    Problem::new(
+        "adapter",
+        Level::Error,
+        "Bluetooth is switched off",
+        "The Bluetooth adapter is off, so phones cannot connect. MediaDeck leaves it as the host set it.",
+    )
+    .fix(&["bluetoothctl power on", "sudo rfkill unblock bluetooth   # if it is blocked"])
+    .help("bluez-not-reachable-or-no-adapter")
 }
 
 #[cfg(test)]

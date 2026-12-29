@@ -175,46 +175,40 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     tokio::spawn(on_change(bluetooth.watch(), move || audio.notify()));
     // One MQTT connection for the sound and every HDMI port; its last will marks the board offline.
     let hub = mqtt::hub::Hub::new(&audio::tv_link::node(&app), &format!("{}/availability", mqtt::audio::base(&app)));
-    tokio::spawn(mqtt::audio::run(app.clone(), hub.clone(), bluetooth.clone()));
     tokio::spawn(audio::tv_link::run(app.clone()));
     tokio::spawn(checks::run(app.clone()));
     tokio::spawn(check_cards_when_plugged(app.clone(), discovery.watch(&["sound"])));
 
-    let gateways: Vec<_> = ports
+    let hdmi_ports: Vec<_> = ports
         .into_iter()
-        .map(|(a, dir)| cec::gateway::App::new(a.number, a.path, a.key, dir, settings.clone(), cec_devices.clone()))
+        .map(|(a, dir)| cec::port::HdmiPort::new(a.number, a.path, a.key, dir, settings.clone(), cec_devices.clone()))
         .collect();
-    for gw in &gateways {
-        gw.watch_devices(discovery.clone());
+    for hdmi in &hdmi_ports {
+        hdmi.watch_devices(discovery.clone());
         if let privilege::Privilege::Root { reason } = &privilege {
-            gw.set_problem(cec::gateway::Problem::new(
-                "root",
-                cec::gateway::Level::Info,
-                "Runs as root",
-                reason.text(),
-            ));
+            hdmi.set_problem(cec::port::Problem::new("root", cec::port::Level::Info, "Runs as root", reason.text()));
         }
-        gw.connect(hub.clone(), gateways.clone());
-        tokio::spawn(gw.clone().run_saver());
-        if !gw.port().enabled {
+        hdmi.connect(hub.clone(), hdmi_ports.clone());
+        tokio::spawn(hdmi.clone().run_saver());
+        if !hdmi.port().enabled {
             // Remove what an earlier run left on the broker for this port.
-            tokio::spawn(mqtt::cec::retire(gw.clone()));
+            tokio::spawn(mqtt::cec::retire(hdmi.clone()));
         }
     }
-    if !gateways.is_empty() {
-        app.connect_tv(std::sync::Arc::new(cec::tv_ports::LocalPorts(gateways.clone())));
+    if !hdmi_ports.is_empty() {
+        app.connect_tv(std::sync::Arc::new(cec::tv_ports::LocalPorts(hdmi_ports.clone())));
         tokio::spawn(audio::tv_link::listen(app.clone()));
     }
     // Phone keys go to the first running HDMI port.
-    if let Some(main) = gateways.first().cloned() {
+    if let Some(main) = hdmi_ports.first().cloned() {
         let inputs: std::sync::Arc<dyn bluetooth::input::InputDevices> = match input {
             Input::Evdev => std::sync::Arc::new(bluetooth::input::Evdev),
             Input::Fake(fake) => std::sync::Arc::new(fake),
         };
         tokio::spawn(bluetooth::keys::run(main.clone(), bluetooth.clone(), inputs, discovery.clone()));
-        tokio::spawn(cec::gateway::report_phones(main.clone(), bluetooth.subscribe()));
-        let ports = gateways.clone();
-        tokio::spawn(on_change(bluetooth.watch(), move || ports.iter().for_each(|gw| gw.notify())));
+        tokio::spawn(cec::port::report_phones(main.clone(), bluetooth.subscribe()));
+        let ports = hdmi_ports.clone();
+        tokio::spawn(on_change(bluetooth.watch(), move || ports.iter().for_each(|hdmi| hdmi.notify())));
     }
 
     // Each part that is turned on and off on its own (ADR 0003). The host starts the ones that
@@ -223,12 +217,15 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     modules.add(std::sync::Arc::new(bluetooth::module::Bluetooth { parts, backend }));
     modules.add(std::sync::Arc::new(audio::module::SoundCards { app: app.clone() }));
     modules.add(std::sync::Arc::new(dlna::module::Dlna { app: app.clone() }));
-    modules.add(std::sync::Arc::new(cec::module::HdmiCec { ports: gateways.clone() }));
+    modules.add(std::sync::Arc::new(cec::module::HdmiCec { ports: hdmi_ports.clone() }));
     modules.add(std::sync::Arc::new(mqtt::module::Mqtt { hub: hub.clone(), settings: settings.clone() }));
+    tokio::spawn(mqtt::audio::run(app.clone(), hub.clone(), bluetooth.clone(), modules.clone()));
+    let audio = app.clone();
+    tokio::spawn(on_change(modules.watch(), move || audio.notify()));
 
     // Activities over the HDMI ports' TVs and receivers, and the Rules that start them (ADR 0004).
     let controls: std::sync::Arc<dyn application::activities::DeviceControls> =
-        std::sync::Arc::new(cec::activities::CecControls::new(gateways.clone()));
+        std::sync::Arc::new(cec::activities::CecControls::new(hdmi_ports.clone()));
     let activities = application::activities::Activities::new(controls.clone(), settings.clone());
 
     // Photos and video on the output set to "Video & Audio", through the player process.
@@ -247,11 +244,11 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     tokio::spawn(mqtt::activities::run(activities.clone(), hub.clone(), settings.clone(), base, node));
     let pages = web::Pages {
         audio: web::audio::router(app.clone(), bluetooth.clone(), modules.clone(), activities),
-        tv: gateways.first().map(|main| web::cec::router(gateways.clone(), main.clone(), bluetooth.clone())),
+        tv: hdmi_ports.first().map(|main| web::cec::router(hdmi_ports.clone(), main.clone(), bluetooth.clone())),
         dlna: dlna::renderer::router(app.clone()),
     };
-    let ports = gateways.clone();
-    let on_new_address = std::sync::Arc::new(move || ports.iter().for_each(|gw| gw.notify()));
+    let ports = hdmi_ports.clone();
+    let on_new_address = std::sync::Arc::new(move || ports.iter().for_each(|hdmi| hdmi.notify()));
     tokio::spawn(web::serve(settings.clone(), pages, on_new_address));
 
     stop.await;
@@ -261,8 +258,8 @@ pub async fn run(start: Start, stop: impl std::future::Future<Output = ()>) {
     if let Err(e) = settings.flush() {
         log::warn!("cannot save the settings: {e}");
     }
-    for gw in &gateways {
-        gw.flush();
+    for hdmi in &hdmi_ports {
+        hdmi.flush();
     }
 }
 

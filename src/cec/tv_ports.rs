@@ -1,27 +1,27 @@
 //! The HDMI ports as the sound's TV link sees them.
 
 use crate::audio::tv_link::{Gateway, TvPorts};
-use crate::cec::gateway::App;
-use crate::mqtt::peerlink::{Command, Event, Reply};
+use crate::cec::messages::{Command, Event, Reply};
+use crate::cec::port::HdmiPort;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 
-pub struct LocalPorts(pub Vec<Arc<App>>);
+pub struct LocalPorts(pub Vec<Arc<HdmiPort>>);
 
 impl TvPorts for LocalPorts {
     fn ports(&self) -> Vec<Gateway> {
         self.0
             .iter()
-            .filter(|gw| gw.running())
-            .map(|gw| {
-                let model = gw.model.lock().unwrap();
+            .filter(|hdmi| hdmi.running())
+            .map(|hdmi| {
+                let model = hdmi.model.lock().unwrap();
                 Gateway {
-                    info: gw.info(),
-                    online: gw.bus.is_up(),
-                    devices: Some(gw.shown(model.catalog()).0),
-                    state: Some(model.state(gw.bus.is_up())),
+                    info: hdmi.info(),
+                    online: hdmi.bus.is_up(),
+                    devices: Some(hdmi.shown(model.catalog()).0),
+                    state: Some(model.state(hdmi.bus.is_up())),
                     last_error: None,
                 }
             })
@@ -29,7 +29,7 @@ impl TvPorts for LocalPorts {
     }
 
     fn run(&self, node: &str, cmd: Command) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send>> {
-        let port = self.0.iter().find(|gw| gw.node == node && gw.running()).cloned();
+        let port = self.0.iter().find(|hdmi| hdmi.node == node && hdmi.running()).cloned();
         Box::pin(async move {
             let port = port?;
             Some(crate::cec::command::execute(&port, cmd).await)
@@ -38,8 +38,8 @@ impl TvPorts for LocalPorts {
 
     fn events(&self) -> tokio::sync::mpsc::UnboundedReceiver<(String, Event)> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        for gw in &self.0 {
-            let (mut events, tx, node) = (gw.events.subscribe(), tx.clone(), gw.node.clone());
+        for hdmi in &self.0 {
+            let (mut events, tx, node) = (hdmi.events.subscribe(), tx.clone(), hdmi.node.clone());
             tokio::spawn(async move {
                 loop {
                     match events.recv().await {

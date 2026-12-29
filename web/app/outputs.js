@@ -94,6 +94,17 @@ define("output-panel", class extends Live {
           ></form-field>
           <form-field f=${f("mixer")} type="select" .options=${mixers} label="Volume control"></form-field>
         </card-section>
+        ${o.use_for === "video" ? html`<card-section heading="Video">
+          <form-field
+            f=${f("lip_sync_ms")}
+            type="number"
+            min="-1000"
+            max="1000"
+            step="10"
+            label="Lip sync (ms)"
+            hint="Sound ahead of the lips: make it later (positive). Behind: earlier (negative). Applies from the next video."
+          ></form-field>
+        </card-section>` : nothing}
         ${pid ? html`<cec-settings pid=${pid}></cec-settings>` : nothing}
       </fold-panel>
     `;

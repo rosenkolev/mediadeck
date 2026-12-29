@@ -1,7 +1,7 @@
 //! The HDMI-CEC API. The page at `/` shows it.
 
-use crate::application::bluetooth::{Bluetooth, Command};
-use crate::cec::gateway::App;
+use crate::application::bluetooth::Bluetooth;
+use crate::cec::port::HdmiPort;
 use crate::domain::bluetooth::Phone;
 use crate::web::cec_settings::TvPage;
 use axum::extract::{Path, State};
@@ -16,13 +16,10 @@ use serde_json::json;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-/// BlueZ limit for an adapter name.
-const MAX_BLUETOOTH_NAME: usize = 248;
-
 /// The HDMI ports, each with its gateway, and the one that handles pairing.
 struct Board {
-    gateways: Vec<Arc<App>>,
-    main: Arc<App>,
+    hdmi_ports: Vec<Arc<HdmiPort>>,
+    main: Arc<HdmiPort>,
     bluetooth: Arc<Bluetooth>,
 }
 
@@ -33,36 +30,32 @@ impl Board {
     }
 
     fn port_keys(&self) -> Vec<String> {
-        self.gateways.iter().map(|g| g.key().to_string()).collect()
+        self.hdmi_ports.iter().map(|g| g.key().to_string()).collect()
     }
 }
 
 /// The HDMI-CEC API. Each port's API is under `/cec{N}/api/...`; the board's own
-/// calls (ports, settings, pairing) are under `/api/...`.
-pub fn router(gateways: Vec<Arc<App>>, main: Arc<App>, bluetooth: Arc<Bluetooth>) -> Router {
-    let board = Arc::new(Board { gateways: gateways.clone(), main, bluetooth });
+/// calls (ports, settings, phones) are under `/api/...`. Pairing is the sound API's.
+pub fn router(hdmi_ports: Vec<Arc<HdmiPort>>, main: Arc<HdmiPort>, bluetooth: Arc<Bluetooth>) -> Router {
+    let board = Arc::new(Board { hdmi_ports: hdmi_ports.clone(), main, bluetooth });
     let mut router = Router::new()
         .route("/api/info", get(|State(b): State<Arc<Board>>| async move { Json(b.main.info()) }))
         .route("/api/ports", get(ports))
         .route("/api/ports/{id}/enabled", post(set_enabled))
         .route("/api/config", get(get_board_config).put(put_board_config))
-        .route("/api/pair", post(pair))
         .route("/api/phones", get(phones))
-        .route("/api/phones/{address}/{action}", post(phone_action))
-        .route("/api/pair/cancel", post(stop_pairing))
-        .route("/api/bluetooth-name", post(bluetooth_name))
         .with_state(board.clone());
-    for app in gateways {
-        router = router.nest(&format!("/cec{}", app.hdmi()), gateway_routes(app));
+    for app in hdmi_ports {
+        router = router.nest(&format!("/cec{}", app.hdmi()), port_routes(app));
     }
     router
 }
 
-fn gateway_routes(app: Arc<App>) -> Router {
+fn port_routes(app: Arc<HdmiPort>) -> Router {
     Router::new()
-        .route("/api/info", get(|State(app): State<Arc<App>>| async move { Json(app.info()) }))
-        .route("/api/devices", get(|State(app): State<Arc<App>>| async move { Json(app.catalog()) }))
-        .route("/api/state", get(|State(app): State<Arc<App>>| async move { Json(app.snapshot()) }))
+        .route("/api/info", get(|State(app): State<Arc<HdmiPort>>| async move { Json(app.info()) }))
+        .route("/api/devices", get(|State(app): State<Arc<HdmiPort>>| async move { Json(app.catalog()) }))
+        .route("/api/state", get(|State(app): State<Arc<HdmiPort>>| async move { Json(app.snapshot()) }))
         .route("/api/events", get(events))
         .route("/api/cmd", post(command))
         .route("/api/devices/{id}/forget", post(forget))
@@ -75,7 +68,7 @@ fn gateway_routes(app: Arc<App>) -> Router {
 
 async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
     let ports: Vec<_> = board
-        .gateways
+        .hdmi_ports
         .iter()
         .map(|app| {
             // The tab names the port after its TV, else after another device on it.
@@ -92,20 +85,19 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         })
         .collect();
     let main = &board.main;
-    // MQTT and peers are seen through a running port.
+    // MQTT is seen through a running port.
     let live = main.keys_port();
     let cfg = main.cfg();
     Json(json!({
         "name": cfg.name,
         "version": crate::VERSION,
         "ports": ports,
-        "pairing_secs_left": board.bluetooth.pairing_secs_left(crate::cec::gateway::now()),
+        "pairing_secs_left": board.bluetooth.pairing_secs_left(crate::cec::port::now()),
         "keys_port": main.keys_port().hdmi() + 1,
         "mqtt": { "enabled": cfg.mqtt.enabled, "broker": live.mqtt().broker() },
         "bluetooth_adapter": cfg.bluetooth.adapter,
         "bluetooth_name": cfg.name,
         "password": !cfg.web.password.is_empty(),
-        "peers": live.peers(),
     }))
 }
 
@@ -116,7 +108,7 @@ struct EnabledReq {
 
 /// Enable or disable an HDMI port (`cecN`): its adapter opens or closes at once.
 async fn set_enabled(State(board): State<Arc<Board>>, Path(id): Path<String>, Json(req): Json<EnabledReq>) -> Response {
-    let Some(app) = board.gateways.iter().find(|a| format!("cec{}", a.hdmi()) == id) else {
+    let Some(app) = board.hdmi_ports.iter().find(|a| format!("cec{}", a.hdmi()) == id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     if app.port().enabled == req.enabled {
@@ -138,7 +130,7 @@ async fn set_enabled(State(board): State<Arc<Board>>, Path(id): Path<String>, Js
 }
 
 /// Change a port's settings and write them; refused when the settings file was unreadable.
-async fn save_port(app: &Arc<App>, change: impl FnOnce(&mut crate::domain::settings::TvPort)) -> Response {
+async fn save_port(app: &Arc<HdmiPort>, change: impl FnOnce(&mut crate::domain::settings::TvPort)) -> Response {
     if app.settings().unreadable().is_some() {
         return refused("The settings file could not be read at start; fix it and restart");
     }
@@ -155,7 +147,7 @@ async fn save_port(app: &Arc<App>, change: impl FnOnce(&mut crate::domain::setti
 }
 
 /// Write the settings now, so the page learns whether they were saved.
-async fn flush(app: &Arc<App>) -> Result<(), String> {
+async fn flush(app: &Arc<HdmiPort>) -> Result<(), String> {
     let settings = app.settings().clone();
     tokio::task::spawn_blocking(move || settings.flush()).await.unwrap_or_else(|e| Err(e.to_string()))
 }
@@ -168,7 +160,7 @@ fn refused(error: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response()
 }
 
-async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+async fn events(State(app): State<Arc<HdmiPort>>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
     let rx = app.subscribe_events();
     let stream = stream::unfold(rx, |mut rx| async move {
         loop {
@@ -182,14 +174,14 @@ async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<Ss
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn command(State(app): State<Arc<App>>, Json(cmd): Json<crate::mqtt::peerlink::Command>) -> Response {
+async fn command(State(app): State<Arc<HdmiPort>>, Json(cmd): Json<crate::cec::messages::Command>) -> Response {
     if !crate::mqtt::peerlink::valid_node(&cmd.from) {
         return (StatusCode::BAD_REQUEST, "from must be [a-z0-9_-]{1,64}").into_response();
     }
     Json(crate::cec::command::execute(&app, cmd).await).into_response()
 }
 
-async fn forget(State(app): State<Arc<App>>, Path(id): Path<String>) -> StatusCode {
+async fn forget(State(app): State<Arc<HdmiPort>>, Path(id): Path<String>) -> StatusCode {
     let Some(device) = app.forget_device(&id) else { return StatusCode::NOT_FOUND };
     crate::mqtt::cec::forget(&app, &device).await;
     app.catalog_changed();
@@ -198,7 +190,7 @@ async fn forget(State(app): State<Arc<App>>, Path(id): Path<String>) -> StatusCo
 
 /// Turn a device off or on again (`turn`: disable or enable), saved. A device that is off
 /// leaves Home, Activities and Home Assistant.
-async fn turn_device(State(app): State<Arc<App>>, Path((id, turn)): Path<(String, String)>) -> Response {
+async fn turn_device(State(app): State<Arc<HdmiPort>>, Path((id, turn)): Path<(String, String)>) -> Response {
     let off = match turn.as_str() {
         "disable" => true,
         "enable" => false,
@@ -221,7 +213,7 @@ struct NameReq {
     name: String,
 }
 
-async fn rename(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): Json<NameReq>) -> StatusCode {
+async fn rename(State(app): State<Arc<HdmiPort>>, Path(id): Path<String>, Json(req): Json<NameReq>) -> StatusCode {
     if app.rename_device(&id, &req.name) {
         StatusCode::NO_CONTENT
     } else {
@@ -230,11 +222,11 @@ async fn rename(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): 
 }
 
 /// A port's settings; the board settings are shown but only change through `/api/config`.
-async fn get_config(State(app): State<Arc<App>>) -> Json<TvPage> {
+async fn get_config(State(app): State<Arc<HdmiPort>>) -> Json<TvPage> {
     Json(TvPage::new(&app.cfg(), &app.port()))
 }
 
-async fn put_config(State(app): State<Arc<App>>, Json(page): Json<TvPage>) -> Response {
+async fn put_config(State(app): State<Arc<HdmiPort>>, Json(page): Json<TvPage>) -> Response {
     save_port(&app, |p| page.apply_to_port(p)).await
 }
 
@@ -247,13 +239,13 @@ async fn put_board_config(State(board): State<Arc<Board>>, Json(page): Json<TvPa
     if board.closed() {
         return refused("The settings file could not be read at start; fix it and restart");
     }
-    let old: Vec<_> = board.gateways.iter().map(|g| (g.cfg().tv_name(), g.port())).collect();
+    let old: Vec<_> = board.hdmi_ports.iter().map(|g| (g.cfg().tv_name(), g.port())).collect();
     let keys = board.port_keys();
     board.main.settings().update(|s| page.apply_to_board(s, &keys));
     if let Err(e) = flush(&board.main).await {
         return refused(&e);
     }
-    for (app, (tv_name, port)) in board.gateways.iter().zip(old) {
+    for (app, (tv_name, port)) in board.hdmi_ports.iter().zip(old) {
         app.catalog_changed(); // the name in Home Assistant
         if app.cfg().tv_name() != tv_name || app.port().device_type != port.device_type {
             app.reopen();
@@ -284,38 +276,6 @@ async fn phones(State(board): State<Arc<Board>>) -> Json<Vec<PhoneView>> {
     Json(board.bluetooth.phones().into_iter().filter(|p| p.is_phone).map(PhoneView::from).collect())
 }
 
-async fn phone_action(State(board): State<Arc<Board>>, Path((address, action)): Path<(String, String)>) -> Response {
-    let Some(phone) = board.bluetooth.phone(&address) else { return StatusCode::NOT_FOUND.into_response() };
-    let command = match action.as_str() {
-        "connect" => Command::Connect(phone.address),
-        "disconnect" => Command::Disconnect(phone.address),
-        "remove" => Command::Remove(phone.address),
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    board.bluetooth.send(command);
-    StatusCode::NO_CONTENT.into_response()
-}
-
-/// Rename the Bluetooth adapter: the name everywhere.
-async fn bluetooth_name(State(board): State<Arc<Board>>, Json(req): Json<NameReq>) -> Response {
-    let name: String = req.name.trim().chars().take(MAX_BLUETOOTH_NAME).collect();
-    if name.is_empty() {
-        return refused("Enter a name");
-    }
-    board.bluetooth.send(Command::Rename(name));
-    ok()
-}
-
-async fn stop_pairing(State(board): State<Arc<Board>>) -> StatusCode {
-    board.bluetooth.send(Command::ClosePairing);
-    StatusCode::NO_CONTENT
-}
-
-async fn pair(State(board): State<Arc<Board>>) -> StatusCode {
-    board.bluetooth.send(Command::OpenPairing);
-    StatusCode::NO_CONTENT
-}
-
 #[derive(Deserialize)]
 struct RawReq {
     to: u8,
@@ -323,7 +283,7 @@ struct RawReq {
     data: String,
 }
 
-async fn raw(State(app): State<Arc<App>>, Json(req): Json<RawReq>) -> Response {
+async fn raw(State(app): State<Arc<HdmiPort>>, Json(req): Json<RawReq>) -> Response {
     if !app.port().allow_raw {
         return (StatusCode::FORBIDDEN, "raw frames are off (cec.allow_raw)").into_response();
     }

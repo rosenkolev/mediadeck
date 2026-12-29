@@ -18,14 +18,12 @@ function moduleLines() {
 // The status lines: [name, what it says, ok | warn | bad].
 function statusLines() {
   const { sound: s, tv } = store, st = s.status, m = s.mqtt, n = s.stats;
-  const peers = (tv?.peers || []).map((p) => [p.info.name, `${p.info.app} ${p.info.version} · ${p.online ? "online" : "offline"}`, p.online ? "ok" : "bad"]);
   return [
     ["MQTT broker", ...(m.broker ? ["Connected · " + m.broker, "ok"] : m.enabled ? ["Not connected. Set MQTT_HOST, or MQTT_ENABLED=false.", "bad"] : ["Off (MQTT_ENABLED)", "bad"])],
     ["Bluetooth", ...(!st.bluez_ok ? ["BlueZ not reachable", "bad"] : !st.adapter_ok ? ["No Bluetooth adapter", "bad"] : [`${s.pairing_secs_left > 0 ? "Pairing" : "Ready"} · ${st.adapter_address}`, "ok"])],
     ["HDMI-CEC", ...(!tv ? ["No HDMI-CEC adapter (/dev/cecN) was found at start: TV control is off.", "bad"] : [tv.ports.map((p) => `HDMI ${p.hdmi}${p.enabled ? "" : " (off)"}`).join(", "), tv.ports.some((p) => p.enabled) ? "ok" : "bad"])],
     ["Video", ...videoLine()],
     ["Sound", ...(n.decode_errors || n.underruns ? [`${n.decode_errors} decode errors, ${n.underruns} underruns`, "warn"] : ["No errors", "ok"])],
-    ...peers,
     ["Page password", ...(s.password ? ["Set (WEB_PASSWORD)", "ok"] : ["Not set: anyone on your network can open this page. Set WEB_PASSWORD when installing.", "warn"])],
   ];
 }

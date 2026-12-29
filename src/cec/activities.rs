@@ -3,23 +3,23 @@
 
 use crate::application::activities::{DeviceControls, Done};
 use crate::cec::catalog::{BOARD_AUDIO, BUS};
-use crate::cec::gateway::App;
+use crate::cec::messages::{Action, Command, Reply, Target};
+use crate::cec::port::HdmiPort;
 use crate::domain::activities::{Device, DeviceKind, Field, Setting, StateSource};
-use crate::mqtt::peerlink::{Action, Command, Reply, Target};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub struct CecControls {
-    pub ports: Vec<Arc<App>>,
+    pub ports: Vec<Arc<HdmiPort>>,
     sequence: AtomicU64,
 }
 
 impl CecControls {
-    pub fn new(ports: Vec<Arc<App>>) -> CecControls {
+    pub fn new(ports: Vec<Arc<HdmiPort>>) -> CecControls {
         CecControls { ports, sequence: AtomicU64::new(0) }
     }
 
-    fn running(&self) -> impl Iterator<Item = &Arc<App>> {
+    fn running(&self) -> impl Iterator<Item = &Arc<HdmiPort>> {
         self.ports.iter().filter(|p| p.running())
     }
 
@@ -32,7 +32,7 @@ impl CecControls {
 }
 
 /// What failed in a reply, as one line.
-fn failures(port: &App, reply: &Reply) -> Option<String> {
+fn failures(port: &HdmiPort, reply: &Reply) -> Option<String> {
     let failed: Vec<String> = reply
         .results
         .iter()

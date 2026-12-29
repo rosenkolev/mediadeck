@@ -1,9 +1,11 @@
-//! MQTT: the peer protocol (design section 3) and Home Assistant discovery (section 9).
+//! MQTT: commands on `<base>/cmd` (the peer protocol, design section 3) and Home Assistant
+//! discovery (section 9).
 
 use crate::cec::catalog::BUS;
-use crate::cec::gateway::{App, Level, Peer};
+use crate::cec::messages::{Action, Command, Target};
+use crate::cec::port::{HdmiPort, Level};
 use crate::mqtt::hub::{Link, Note};
-use crate::mqtt::peerlink::{Action, Command, Info, RepeatFilter, Target};
+use crate::mqtt::peerlink::RepeatFilter;
 use rumqttc::QoS;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -15,11 +17,11 @@ use std::time::{Duration, Instant};
 const RETAINED_WINDOW: Duration = Duration::from_secs(3);
 
 /// `<prefix>/<component>/<node>/<object>/config`: every discovery config of this node.
-fn own_discovery(app: &App, prefix: &str) -> String {
+fn own_discovery(app: &HdmiPort, prefix: &str) -> String {
     format!("{prefix}/+/{}/+/config", app.node())
 }
 
-pub async fn run(app: Arc<App>) {
+pub async fn run(app: Arc<HdmiPort>) {
     let Some(hub) = app.mqtt().hub.get().cloned() else { return };
     let prefix = app.cfg().mqtt.discovery_prefix.clone();
     let (link, mut notes) = hub.join();
@@ -51,8 +53,8 @@ pub async fn run(app: Arc<App>) {
     }
 }
 
-/// The port stops: peers see it offline, and its subscriptions end.
-pub fn leave(app: &App) {
+/// The port stops: its availability goes offline, and its subscriptions end.
+pub fn leave(app: &HdmiPort) {
     *app.mqtt().broker.lock().unwrap() = None;
     let Some(link) = app.mqtt().link.lock().unwrap().take() else { return };
     let topic = format!("{}/availability", app.base());
@@ -62,9 +64,9 @@ pub fn leave(app: &App) {
     });
 }
 
-/// A port that is turned off: remove what an earlier run left on the broker (its peer
-/// announcement, state and Home Assistant entities).
-pub async fn retire(app: Arc<App>) {
+/// A port that is turned off: remove what an earlier run left on the broker (its old
+/// peer announcement, state and Home Assistant entities).
+pub async fn retire(app: Arc<HdmiPort>) {
     let Some(hub) = app.mqtt().hub.get().cloned() else { return };
     let (link, mut notes) = hub.join();
     let filter = own_discovery(&app, &app.cfg().mqtt.discovery_prefix);
@@ -97,24 +99,20 @@ pub async fn retire(app: Arc<App>) {
         for topic in topics {
             link.publish(topic, QoS::AtLeastOnce, true, "").await;
         }
-        log::info!(
-            "HDMI {}: turned off; its Home Assistant entities and peer announcement are removed",
-            app.hdmi() + 1
-        );
+        log::info!("HDMI {}: turned off; its Home Assistant entities are removed", app.hdmi() + 1);
     }
     // No broker: nothing to clean now.
     link.leave();
 }
 
-async fn announce(app: &App, client: &Link, prefix: &str) {
+async fn announce(app: &HdmiPort, client: &Link, prefix: &str) {
     let base = &app.base();
     app.mqtt().published.lock().unwrap().retained.clear();
     client.subscribe(format!("{base}/cmd"), QoS::AtLeastOnce).await;
     client.subscribe(format!("{base}/ha/#"), QoS::AtMostOnce).await;
-    client.subscribe(format!("{}/+", crate::mqtt::peerlink::DISCOVERY_ROOT), QoS::AtLeastOnce).await;
     client.subscribe(own_discovery(app, prefix), QoS::AtMostOnce).await;
-    let info = serde_json::to_string(&app.info()).unwrap_or_default();
-    client.publish(crate::mqtt::peerlink::discovery_topic(app.node()), QoS::AtLeastOnce, true, info).await;
+    // Older versions announced the port to peers: clear that retained message.
+    client.publish(crate::mqtt::peerlink::discovery_topic(app.node()), QoS::AtLeastOnce, true, "").await;
     client.publish(format!("{base}/availability"), QoS::AtLeastOnce, true, "online").await;
     // A restarted broker may have lost the retained topics.
     let state = serde_json::to_string(&app.state()).unwrap_or_default();
@@ -143,7 +141,14 @@ async fn announce(app: &App, client: &Link, prefix: &str) {
     }
 }
 
-fn on_publish(app: &Arc<App>, client: &Link, repeats: &mut RepeatFilter, topic: &str, payload: &[u8], retain: bool) {
+fn on_publish(
+    app: &Arc<HdmiPort>,
+    client: &Link,
+    repeats: &mut RepeatFilter,
+    topic: &str,
+    payload: &[u8],
+    retain: bool,
+) {
     let base = &app.base();
     if topic == format!("{base}/cmd") {
         if retain {
@@ -175,61 +180,19 @@ fn on_publish(app: &Arc<App>, client: &Link, repeats: &mut RepeatFilter, topic: 
         if !retain {
             ha_command(app, rest, &String::from_utf8_lossy(payload));
         }
-    } else if let Some(node) = topic.strip_prefix(&format!("{}/", crate::mqtt::peerlink::DISCOVERY_ROOT)) {
-        on_peer_info(app, client, node, payload);
-    } else if let Some(node) = topic.strip_suffix("/availability").and_then(|base| app.peer_at(base)) {
-        app.set_peer_online(&node, payload == b"online");
     } else if retain && !payload.is_empty() && topic.ends_with("/config") {
         app.mqtt().published.lock().unwrap().retained.insert(topic.to_string());
     }
 }
 
-fn on_peer_info(app: &App, client: &Link, node: &str, payload: &[u8]) {
-    if node == app.node() || !crate::mqtt::peerlink::valid_node(node) {
-        return;
-    }
-    let old = app.peer(node);
-    let old_base = old.as_ref().map(|p| p.info.base.clone());
-    let unsubscribe = |base: Option<String>| {
-        let Some(base) = base else { return };
-        let client = client.clone();
-        tokio::spawn(async move {
-            client.unsubscribe(format!("{base}/availability")).await;
-        });
-    };
-    if payload.is_empty() {
-        app.forget_peer(node);
-        return unsubscribe(old_base);
-    }
-    let Ok(info) = serde_json::from_slice::<Info>(payload) else { return };
-    if info.peer_api != crate::mqtt::peerlink::PEER_API || info.node != node {
-        return log::info!("peer {node}: protocol {} not supported", info.peer_api);
-    }
-    // A wildcard or a base overlapping ours would break the subscription or steal our topics.
-    if !crate::mqtt::peerlink::safe_base(&info.base, app.base()) {
-        return log::warn!("peer {node}: ignored, its base {:?} is not a plain topic", info.base);
-    }
-    let same_base = old_base.as_deref() == Some(info.base.as_str());
-    // A re-announcement keeps the known online state; the retained availability follows.
-    let online = same_base && old.is_some_and(|p| p.online);
-    app.set_peer(Peer { info: info.clone(), online });
-    if !same_base {
-        unsubscribe(old_base);
-        let (client, base) = (client.clone(), info.base.clone());
-        tokio::spawn(async move {
-            client.subscribe(format!("{base}/availability"), QoS::AtLeastOnce).await;
-        });
-    }
-}
-
 /// Home Assistant entities publish plain values to `<base>/ha/<device>/<field>`.
-fn ha_command(app: &Arc<App>, path: &str, payload: &str) {
+fn ha_command(app: &Arc<HdmiPort>, path: &str, payload: &str) {
     let Some((device, field)) = path.split_once('/') else { return };
     if !app.port().mqtt_controls {
         return log::debug!("ignored {path}: device controls over MQTT are off");
     }
     let payload = payload.trim().to_string();
-    let mut cmd = Command::new(format!("ha-{}", crate::cec::gateway::now_millis()), "homeassistant", Action::Apply);
+    let mut cmd = Command::new(format!("ha-{}", crate::cec::port::now_millis()), "homeassistant", Action::Apply);
     let mut t = Target { device: device.into(), ..Default::default() };
     match field {
         "rescan" => cmd.action = Action::Rescan,
@@ -239,11 +202,11 @@ fn ha_command(app: &Arc<App>, path: &str, payload: &str) {
         "system_audio" => t.system_audio = Some(payload),
         "volume" => {
             t.volume = Some(match payload.parse::<f64>() {
-                Ok(v) => crate::mqtt::peerlink::Volume::Level(v.clamp(0.0, 100.0).round() as u8),
-                Err(_) => crate::mqtt::peerlink::Volume::Step(payload),
+                Ok(v) => crate::cec::messages::Volume::Level(v.clamp(0.0, 100.0).round() as u8),
+                Err(_) => crate::cec::messages::Volume::Step(payload),
             })
         }
-        "key" => t.key = Some(crate::mqtt::peerlink::Key::Name(payload)),
+        "key" => t.key = Some(crate::cec::messages::Key::Name(payload)),
         _ => return,
     }
     if cmd.action == Action::Apply {
@@ -259,9 +222,9 @@ fn ha_command(app: &Arc<App>, path: &str, payload: &str) {
 }
 
 /// State on every change (debounced); the catalog and HA discovery when they change.
-async fn publisher(app: Arc<App>, client: Link) {
+async fn publisher(app: Arc<HdmiPort>, client: Link) {
     let mut rx = app.watch();
-    let (mut last_state, mut last_info, mut last_problems) = (String::new(), String::new(), String::new());
+    let (mut last_state, mut last_problems) = (String::new(), String::new());
     loop {
         if rx.changed().await.is_err() {
             return;
@@ -273,14 +236,7 @@ async fn publisher(app: Arc<App>, client: Link) {
             client.publish(format!("{}/state", app.base()), QoS::AtLeastOnce, true, state.clone()).await;
             last_state = state;
         }
-        // A rename changes the announcement; problems feed the HA problem sensor.
-        let info = serde_json::to_string(&app.info()).unwrap_or_default();
-        if info != last_info {
-            let _ = client
-                .publish(crate::mqtt::peerlink::discovery_topic(app.node()), QoS::AtLeastOnce, true, info.clone())
-                .await;
-            last_info = info;
-        }
+        // Problems feed the HA problem sensor.
         let problems: Vec<String> =
             app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
         let problems = serde_json::to_string(&problems).unwrap_or_default();
@@ -291,7 +247,7 @@ async fn publisher(app: Arc<App>, client: Link) {
     }
 }
 
-async fn event_publisher(app: Arc<App>, client: Link) {
+async fn event_publisher(app: Arc<HdmiPort>, client: Link) {
     let mut events = app.subscribe_events();
     loop {
         let e = match events.recv().await {
@@ -348,7 +304,7 @@ pub struct Published {
 
 /// `devices` topic and HA discovery, when the catalog, the name, the address, the key buttons
 /// or the prefix changed (or `force`). Entities no longer offered get an empty config (removed).
-async fn publish_catalog(app: &App, client: &Link, force: bool) {
+async fn publish_catalog(app: &HdmiPort, client: &Link, force: bool) {
     let catalog = app.catalog();
     let text = serde_json::to_string(&catalog).unwrap_or_default();
     let cfg = app.cfg();
@@ -383,11 +339,11 @@ async fn publish_catalog(app: &App, client: &Link, force: bool) {
 }
 
 /// Remove a forgotten device's entities from Home Assistant.
-pub async fn forget(app: &App, device: &crate::mqtt::peerlink::Device) {
+pub async fn forget(app: &HdmiPort, device: &crate::cec::messages::Device) {
     let Some(client) = app.mqtt().link.lock().unwrap().clone() else { return };
     let cfg = app.cfg();
     let port = app.port();
-    let catalog = crate::mqtt::peerlink::Devices { devices: vec![device.clone()] };
+    let catalog = crate::cec::messages::Devices { devices: vec![device.clone()] };
     for (topic, _) in discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &port.key_buttons) {
         client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
@@ -397,8 +353,8 @@ pub async fn forget(app: &App, device: &crate::mqtt::peerlink::Device) {
 /// so entity ids and automations survive restarts and unplugged devices (design section 4).
 /// Without `cec.mqtt_controls` only entities that show state are offered.
 fn discovery(
-    app: &App,
-    catalog: &crate::mqtt::peerlink::Devices,
+    app: &HdmiPort,
+    catalog: &crate::cec::messages::Devices,
     prefix: &str,
     key_buttons: &[String],
 ) -> Vec<(String, Value)> {
@@ -619,7 +575,7 @@ mod tests {
         let mut settings = crate::domain::settings::Settings::default();
         settings.tv.entry("p".into()).or_default().mqtt_controls = controls;
         let settings = crate::application::settings::in_memory(settings);
-        let app = App::new(
+        let app = HdmiPort::new(
             0,
             "/dev/cec0".into(),
             "p".into(),

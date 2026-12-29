@@ -1065,3 +1065,85 @@ fn home_assistant_puts_a_photo_on_the_tv() {
     broker.publish(&format!("{base}/cmd/screen"), "stop");
     deck.state_when("the screen is black", |s| s["screen"]["state"] == "black");
 }
+
+/// Serves a 30 s tone as a WAV file at the returned URL; the count says how often it was asked.
+fn music_server() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    const RATE: u32 = 8000;
+    let samples: Vec<u8> = (0..RATE * 30)
+        .flat_map(|i| (((i as f64 * 440.0 * std::f64::consts::TAU / RATE as f64).sin() * 9000.0) as i16).to_le_bytes())
+        .collect();
+    let mut wav = Vec::new();
+    wav.extend(b"RIFF");
+    wav.extend((36 + samples.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes()); // PCM
+    wav.extend(1u16.to_le_bytes()); // mono
+    wav.extend(RATE.to_le_bytes());
+    wav.extend((RATE * 2).to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((samples.len() as u32).to_le_bytes());
+    wav.extend(samples);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/song.wav", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = asked.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let wav = wav.clone();
+            std::thread::spawn(move || {
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request);
+                let head =
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n", wav.len());
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&wav);
+            });
+        }
+    });
+    (url, asked)
+}
+
+#[test]
+fn dlna_music_goes_on_after_a_video() {
+    let deck = Deck::start("screen-dlna-music", Overrides::default());
+    video_output(&deck);
+    let (song, asked) = music_server();
+    let uri = format!("<CurrentURI>{song}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>");
+    assert_eq!(dlna(&deck, "default", "SetAVTransportURI", &uri).0, 200);
+    assert_eq!(dlna(&deck, "default", "Play", "<Speed>1</Speed>").0, 200);
+    deck.cards_when("the song plays", |c| c.level(DEFAULT_CARD) > AUDIBLE);
+
+    assert_eq!(show(&deck, "http://ha.local/media/film.mp4"), NO_CONTENT);
+    deck.state_when("the video has the sound", |s| s["source"] == "video");
+    deck.player.end_video();
+    deck.state_when("the song plays again", |s| s["source"] == "network");
+    deck.cards_when("and is heard", |c| c.level(DEFAULT_CARD) > AUDIBLE);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2, "asked again, from where it stopped");
+    let (_, info) = dlna(&deck, "default", "GetTransportInfo", "");
+    assert!(info.contains("PLAYING"), "{info}");
+}
+
+#[test]
+fn a_module_turned_off_leaves_its_home_assistant_entities_unavailable() {
+    let broker = Broker::start();
+    let deck = Deck::start("mqtt-modules", mqtt_to(&broker));
+    let base = board_availability(&broker).trim_end_matches("/availability").to_string();
+    let running = |module: &str| {
+        let state = broker.retained(&format!("{base}/state")).unwrap_or_default();
+        serde_json::from_str::<serde_json::Value>(&state).unwrap_or_default()["modules"][module].clone()
+    };
+    tv_when("Bluetooth runs", || running("bluetooth") == true);
+    let topic = &broker.retained_topics("homeassistant/switch/+/pairing_switch/config")[0];
+    let config: serde_json::Value = serde_json::from_str(&broker.retained(topic).unwrap()).unwrap();
+    assert_eq!(config["availability_mode"], "all");
+    assert!(config["availability"][1]["value_template"].as_str().unwrap().contains("modules.bluetooth"), "{config}");
+
+    deck.switch_modules(serde_json::json!({ "bluetooth": false }));
+    tv_when("Home Assistant sees Bluetooth off", || running("bluetooth") == false);
+    assert_eq!(running("sound_cards"), true, "the others still run");
+}

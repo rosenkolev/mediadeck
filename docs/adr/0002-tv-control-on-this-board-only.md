@@ -9,6 +9,7 @@ broker outages between the two parts, and the link works without an MQTT broker.
 ## Consequences
 
 - Each HDMI port still offers its own MQTT `cmd` topic, so Home Assistant and scripts can control
-  it. The peer protocol (`mqtt/peerlink.rs`) stays for that topic only.
+  it. The peer protocol stays for that topic only: its messages are in `cec/messages.rs`, its
+  topics in `mqtt/peerlink.rs`. Ports no longer announce themselves to peers.
 - A MediaDeck cannot control the TV of another MediaDeck. Adding that back means a new
   transport behind `TvPorts`, not a change to the rules.

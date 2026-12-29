@@ -2,16 +2,16 @@
 
 use crate::cec::bus::{self, CecError};
 use crate::cec::catalog::{BOARD_AUDIO, BUS};
-use crate::cec::gateway::App;
+use crate::cec::messages::{Action, Choice, Command, FieldResult, Reply, Target, Volume};
+use crate::cec::port::HdmiPort;
 use crate::domain::cec::msg::*;
-use crate::mqtt::peerlink::{Action, Choice, Command, FieldResult, Reply, Target, Volume};
 use futures_util::future::{join_all, BoxFuture};
 use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub async fn execute(app: &Arc<App>, cmd: Command) -> Reply {
+pub async fn execute(app: &Arc<HdmiPort>, cmd: Command) -> Reply {
     match cmd.action {
         Action::Rescan => {
             app.bus.rescan.notify_one();
@@ -35,7 +35,7 @@ pub async fn execute(app: &Arc<App>, cmd: Command) -> Reply {
 /// Run the targets in order. `before` runs before each target (sessions save the current
 /// values there).
 pub async fn run_targets<'a>(
-    app: &Arc<App>,
+    app: &Arc<HdmiPort>,
     cmd: &'a Command,
     mut before: impl FnMut(&'a Target) -> BoxFuture<'a, ()>,
 ) -> Vec<FieldResult> {
@@ -69,7 +69,7 @@ type Confirm = BoxFuture<'static, bool>;
 /// Apply the fields of one target in their fixed order. Commands to one device run one at a
 /// time. Returns the results and the confirmations still running (by result index).
 pub async fn apply_target(
-    app: &Arc<App>,
+    app: &Arc<HdmiPort>,
     t: &Target,
     origin: &str,
     timeout: Duration,
@@ -134,7 +134,7 @@ fn safe_to_repeat(field: &str, value: &Value) -> bool {
 
 /// Up to 2 retries of safe fields when the bus did not acknowledge.
 async fn apply_with_retry(
-    app: &Arc<App>,
+    app: &Arc<HdmiPort>,
     device: &str,
     field: &str,
     value: &Value,
@@ -162,13 +162,13 @@ fn invalid(msg: impl Into<String>) -> FieldError {
     ("invalid", msg.into())
 }
 
-fn quirk(app: &App, device: &str) -> crate::domain::cec::quirks::Quirk {
+fn quirk(app: &HdmiPort, device: &str) -> crate::domain::cec::quirks::Quirk {
     let vendor = app.model.lock().unwrap().devices.get(device).and_then(|d| d.vendor);
     crate::domain::cec::quirks::for_vendor(vendor, &app.port().quirks)
 }
 
 /// Logical address of an online device.
-fn la_of(app: &App, device: &str) -> Result<u8, FieldError> {
+fn la_of(app: &HdmiPort, device: &str) -> Result<u8, FieldError> {
     let model = app.model.lock().unwrap();
     let dev = model.devices.get(device).ok_or(("unknown_device", format!("No device \"{device}\"")))?;
     match dev.live.la {
@@ -177,7 +177,7 @@ fn la_of(app: &App, device: &str) -> Result<u8, FieldError> {
     }
 }
 
-fn has(app: &App, device: &str, field: &str) -> bool {
+fn has(app: &HdmiPort, device: &str, field: &str) -> bool {
     if device == BUS {
         return field == "source";
     }
@@ -195,7 +195,7 @@ fn has(app: &App, device: &str, field: &str) -> bool {
 
 /// Apply one field. Returns the value set and, when it can be read back, a confirmation.
 async fn apply_field(
-    app: &Arc<App>,
+    app: &Arc<HdmiPort>,
     device: &str,
     field: &str,
     value: &Value,
@@ -286,12 +286,12 @@ async fn apply_field(
         }
         "key" => {
             let la = la_of(app, device)?;
-            let key: crate::mqtt::peerlink::Key =
+            let key: crate::cec::messages::Key =
                 serde_json::from_value(value.clone()).map_err(|_| invalid("bad key"))?;
             let code = key_code(key.name()).ok_or_else(|| invalid(format!("unknown key \"{}\"", key.name())))?;
             let hold = match key {
-                crate::mqtt::peerlink::Key::Hold { hold_ms, .. } => hold_ms.min(10_000),
-                crate::mqtt::peerlink::Key::Name(_) => 0,
+                crate::cec::messages::Key::Hold { hold_ms, .. } => hold_ms.min(10_000),
+                crate::cec::messages::Key::Name(_) => 0,
             };
             press(app, la, code, hold).await.map_err(cec_err)?;
             Ok((json!(key.name()), None))
@@ -300,7 +300,7 @@ async fn apply_field(
     }
 }
 
-async fn power_on(app: &App, la: u8) -> Result<(), CecError> {
+async fn power_on(app: &HdmiPort, la: u8) -> Result<(), CecError> {
     if la == LA_TV {
         bus::send(app, LA_TV, &[IMAGE_VIEW_ON]).await
     } else {
@@ -308,7 +308,7 @@ async fn power_on(app: &App, la: u8) -> Result<(), CecError> {
     }
 }
 
-async fn standby(app: &Arc<App>, device: &str, la: u8) -> Result<(), CecError> {
+async fn standby(app: &Arc<HdmiPort>, device: &str, la: u8) -> Result<(), CecError> {
     let q = quirk(app, device);
     bus::send(app, la, &[STANDBY]).await?;
     if q.standby_extra_key {
@@ -327,7 +327,7 @@ fn retry_with_power_off_key(la: u8, extra_key: bool) -> bool {
 }
 
 /// LG TVs turn themselves back on a few seconds after standby: send standby once more.
-async fn rewake_guard(app: Arc<App>, device: String, la: u8, secs: u64) {
+async fn rewake_guard(app: Arc<HdmiPort>, device: String, la: u8, secs: u64) {
     let mut events = app.events.subscribe();
     let until = tokio::time::Instant::now() + Duration::from_secs(secs);
     while let Ok(Ok(e)) = tokio::time::timeout_at(until, events.recv()).await {
@@ -339,7 +339,7 @@ async fn rewake_guard(app: Arc<App>, device: String, la: u8, secs: u64) {
     }
 }
 
-async fn set_source(app: &App, id: &str, phys: u16) -> Result<(), CecError> {
+async fn set_source(app: &HdmiPort, id: &str, phys: u16) -> Result<(), CecError> {
     let [hi, lo] = phys.to_be_bytes();
     if id == "board" {
         bus::send(app, LA_BROADCAST, &[ACTIVE_SOURCE, hi, lo]).await?;
@@ -355,7 +355,7 @@ async fn set_source(app: &App, id: &str, phys: u16) -> Result<(), CecError> {
 /// System Audio Mode Request with the board's address (the current source only when the
 /// board has none), so the receiver turns on and plays the board without waking the TV
 /// (design 8.5).
-async fn system_audio(app: &App, la: u8, on: bool) -> Result<(), CecError> {
+async fn system_audio(app: &HdmiPort, la: u8, on: bool) -> Result<(), CecError> {
     let data = if on {
         let phys = {
             let m = app.model.lock().unwrap();
@@ -369,7 +369,7 @@ async fn system_audio(app: &App, la: u8, on: bool) -> Result<(), CecError> {
     bus::send(app, la, &data).await
 }
 
-async fn press(app: &App, la: u8, code: u8, hold_ms: u64) -> Result<(), CecError> {
+async fn press(app: &HdmiPort, la: u8, code: u8, hold_ms: u64) -> Result<(), CecError> {
     let end = Instant::now() + Duration::from_millis(hold_ms);
     loop {
         bus::send(app, la, &[USER_CONTROL_PRESSED, code]).await?;
@@ -381,7 +381,7 @@ async fn press(app: &App, la: u8, code: u8, hold_ms: u64) -> Result<(), CecError
     bus::send(app, la, &[USER_CONTROL_RELEASED]).await
 }
 
-async fn audio_status(app: &App, la: u8) -> Option<(u8, bool)> {
+async fn audio_status(app: &HdmiPort, la: u8) -> Option<(u8, bool)> {
     let m = bus::request(app, la, &[GIVE_AUDIO_STATUS], REPORT_AUDIO_STATUS).await.ok()?;
     let s = *m.params().first()?;
     Some((s & 0x7f, s & 0x80 != 0)).filter(|(v, _)| *v <= 100)
@@ -390,7 +390,7 @@ async fn audio_status(app: &App, la: u8) -> Option<(u8, bool)> {
 /// A level becomes Set Audio Volume Level when the receiver supports it, else up/down steps
 /// at most 4 per second. A newer level for the same device stops the steps toward an older
 /// one (`generation`).
-async fn set_volume(app: &App, device: &str, la: u8, volume: &Volume, generation: u64) -> Result<(), CecError> {
+async fn set_volume(app: &HdmiPort, device: &str, la: u8, volume: &Volume, generation: u64) -> Result<(), CecError> {
     let code = match volume {
         Volume::Step(s) if s == "up" => 0x41,
         Volume::Step(s) if s == "down" => 0x42,
@@ -439,7 +439,7 @@ async fn set_volume(app: &App, device: &str, la: u8, volume: &Volume, generation
 }
 
 /// The virtual audio system's volume is set by a consumer and reported to the TV.
-fn board_volume(app: &Arc<App>, value: &Value) -> Result<Value, FieldError> {
+fn board_volume(app: &Arc<HdmiPort>, value: &Value) -> Result<Value, FieldError> {
     let (events, status) = {
         let mut model = app.model.lock().unwrap();
         let live = &model.devices.get(BOARD_AUDIO).ok_or(("unknown_device", "No virtual audio system".into()))?.live;
@@ -494,7 +494,7 @@ where
     .boxed()
 }
 
-fn confirm_power(app: Arc<App>, device: String, la: u8, target: &'static str, timeout: Duration) -> Confirm {
+fn confirm_power(app: Arc<HdmiPort>, device: String, la: u8, target: &'static str, timeout: Duration) -> Confirm {
     let q = quirk(&app, &device);
     let resend_system_audio = device == "tv" && q.resend_system_audio_after_tv_on;
     let extra_key = q.standby_extra_key;
@@ -539,7 +539,7 @@ fn confirm_power(app: Arc<App>, device: String, la: u8, target: &'static str, ti
     .boxed()
 }
 
-fn confirm_source(app: Arc<App>, id: String, phys: u16, timeout: Duration) -> Confirm {
+fn confirm_source(app: Arc<HdmiPort>, id: String, phys: u16, timeout: Duration) -> Confirm {
     let resend: Resend = {
         let (app, id) = (app.clone(), id.clone());
         Box::new(move || {
@@ -563,7 +563,7 @@ fn confirm_source(app: Arc<App>, id: String, phys: u16, timeout: Duration) -> Co
     poll_until(timeout, check, Some(resend))
 }
 
-fn confirm_system_audio(app: Arc<App>, la: u8, on: bool, timeout: Duration) -> Confirm {
+fn confirm_system_audio(app: Arc<HdmiPort>, la: u8, on: bool, timeout: Duration) -> Confirm {
     let resend: Resend = {
         let app = app.clone();
         Box::new(move || {
@@ -585,7 +585,7 @@ fn confirm_system_audio(app: Arc<App>, la: u8, on: bool, timeout: Duration) -> C
 }
 
 /// Confirmed when the receiver reports the level (within one step); for steps, any report.
-fn confirm_volume(app: Arc<App>, la: u8, level: Option<u8>, timeout: Duration) -> Confirm {
+fn confirm_volume(app: Arc<HdmiPort>, la: u8, level: Option<u8>, timeout: Duration) -> Confirm {
     let check = move || {
         let app = app.clone();
         async move {
@@ -603,7 +603,7 @@ fn confirm_volume(app: Arc<App>, la: u8, level: Option<u8>, timeout: Duration) -
 // ---------------------------------------------------------------- reading
 
 /// Read the current value of a restorable field from the device (sessions, design 3.7).
-pub async fn read_value(app: &App, device: &str, field: &str) -> Option<Value> {
+pub async fn read_value(app: &HdmiPort, device: &str, field: &str) -> Option<Value> {
     let la = if device == BUS || device == BOARD_AUDIO { None } else { la_of(app, device).ok() };
     match (field, la) {
         ("power", Some(la)) => bus::request(app, la, &[GIVE_DEVICE_POWER_STATUS], REPORT_POWER_STATUS)
@@ -628,7 +628,7 @@ pub async fn read_value(app: &App, device: &str, field: &str) -> Option<Value> {
 
 /// `learn_input`: with `audio_input` set, store that input under the name; else store the
 /// current active source.
-async fn learn_input(app: &App, t: &Target) -> FieldResult {
+async fn learn_input(app: &HdmiPort, t: &Target) -> FieldResult {
     let name = t.name.clone().unwrap_or_else(|| "Learned input".into());
     if let Some(input) = &t.audio_input {
         if !input.starts_with("input:") {

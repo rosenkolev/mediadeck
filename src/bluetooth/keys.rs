@@ -4,8 +4,8 @@
 use crate::application::bluetooth::Bluetooth;
 use crate::application::discovery::Discovery;
 use crate::bluetooth::input::{Candidate, InputDevices, Presses};
-use crate::cec::gateway::{App, Level, Problem};
-use crate::mqtt::peerlink::{Action, Command, Key, Target, Volume};
+use crate::cec::messages::{Action, Command, Key, Target, Volume};
+use crate::cec::port::{HdmiPort, Level, Problem};
 use evdev::KeyCode;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -22,7 +22,12 @@ const RECHECK: Duration = Duration::from_secs(60);
 /// The wait after a device event, before its node is opened.
 const SETTLE: Duration = Duration::from_millis(300);
 
-pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>, inputs: Arc<dyn InputDevices>, discovery: Arc<Discovery>) {
+pub async fn run(
+    app: Arc<HdmiPort>,
+    bluetooth: Arc<Bluetooth>,
+    inputs: Arc<dyn InputDevices>,
+    discovery: Arc<Discovery>,
+) {
     let mut devices = discovery.watch(&["input"]);
     while !app.cfg().keys.enabled {
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -94,17 +99,16 @@ pub async fn run(app: Arc<App>, bluetooth: Arc<Bluetooth>, inputs: Arc<dyn Input
 }
 
 /// A phone's keyboard connected or disconnected, as an event of the port that gets the keys.
-fn keyboard_event(app: &Arc<App>, name: &str, connected: bool) {
+fn keyboard_event(app: &Arc<HdmiPort>, name: &str, connected: bool) {
     let value = serde_json::json!({ "phone": name, "connected": connected });
-    let event =
-        crate::mqtt::peerlink::Event { kind: "phone_keyboard".into(), value: Some(value), ..Default::default() };
+    let event = crate::cec::messages::Event { kind: "phone_keyboard".into(), value: Some(value), ..Default::default() };
     app.keys_port().emit(vec![event]);
 }
 
 /// Devices listed in `hid.devices`, and Bluetooth input devices of paired phones (design
 /// 8.3). Not the host's own Bluetooth keyboards, and not the "(AVRCP)" input BlueZ creates
 /// for a phone that streams to a speaker: those keys belong to the host.
-fn wanted(app: &App, name: &str, unique: &str, bluetooth: bool, phones: &HashSet<String>) -> bool {
+fn wanted(app: &HdmiPort, name: &str, unique: &str, bluetooth: bool, phones: &HashSet<String>) -> bool {
     if app.cfg().keys.devices.iter().any(|d| d.to_lowercase() == unique) {
         return true;
     }
@@ -112,7 +116,7 @@ fn wanted(app: &App, name: &str, unique: &str, bluetooth: bool, phones: &HashSet
     bluetooth && !avrcp && phones.contains(unique)
 }
 
-async fn read(app: &Arc<App>, mut presses: Presses) {
+async fn read(app: &Arc<HdmiPort>, mut presses: Presses) {
     while let Some(code) = presses.recv().await {
         if !app.cfg().keys.enabled {
             return; // phone keys turned off: let the device go
@@ -123,12 +127,12 @@ async fn read(app: &Arc<App>, mut presses: Presses) {
             // a `key` event of a device, so Home Assistant's device triggers stay the TV's.
             log::info!("phone key {code:?} to {}", target.device);
             let value = serde_json::json!({ "key": format!("{code:?}"), "to": target.device });
-            app.emit(vec![crate::mqtt::peerlink::Event {
+            app.emit(vec![crate::cec::messages::Event {
                 kind: "phone_key".into(),
                 value: Some(value),
                 ..Default::default()
             }]);
-            let mut cmd = Command::new(format!("hid-{}", crate::cec::gateway::now_millis()), "phone", Action::Apply);
+            let mut cmd = Command::new(format!("hid-{}", crate::cec::port::now_millis()), "phone", Action::Apply);
             cmd.targets.push(target);
             let reply = crate::cec::command::execute(app, cmd).await;
             if !reply.ok {
@@ -138,7 +142,7 @@ async fn read(app: &Arc<App>, mut presses: Presses) {
     }
 }
 
-fn target_for(app: &App, code: KeyCode) -> Option<Target> {
+fn target_for(app: &HdmiPort, code: KeyCode) -> Option<Target> {
     let cfg = app.cfg();
     let evdev_name = format!("{code:?}");
     let key = cfg.keys.keymap.get(&evdev_name).map(String::as_str).or_else(|| default_key(code))?;

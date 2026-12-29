@@ -2,8 +2,8 @@
 
 use crate::cec::catalog::BUS;
 use crate::cec::command::{apply_target, read_value, run_targets};
-use crate::cec::gateway::{now, App};
-use crate::mqtt::peerlink::{Command, FieldResult, Reply, Target};
+use crate::cec::messages::{Command, FieldResult, Reply, Target};
+use crate::cec::port::{now, HdmiPort};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,14 +35,8 @@ pub struct Session {
     /// Unix time of a pending delayed restore; kept across restarts (rule 9).
     #[serde(default)]
     pub restore_due: Option<u64>,
-    /// The owner is a peer on MQTT: when it stays offline or disappears, the session is
-    /// restored (rule 8). Home Assistant and the web UI are not peers.
-    #[serde(default)]
-    pub peer_owner: bool,
     #[serde(skip)]
     last_cmd: Vec<(String, Instant)>,
-    #[serde(skip)]
-    owner_offline_since: Option<Instant>,
     /// Being put back: a new start of the same session waits for that to finish.
     #[serde(skip)]
     restoring: bool,
@@ -65,7 +59,7 @@ impl Sessions {
         Sessions { list: crate::infrastructure::files::load(path).ok().flatten().unwrap_or_default(), dirty: false }
     }
 
-    /// Mark for saving; callers then call `App::request_save`.
+    /// Mark for saving; callers then call `HdmiPort::request_save`.
     fn changed(&mut self) {
         self.dirty = true;
     }
@@ -107,7 +101,7 @@ fn unknown_session(cmd: &Command) -> Reply {
 }
 
 /// `session.start`, and `apply` with a session name.
-pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
+pub async fn start(app: &Arc<HdmiPort>, cmd: &Command) -> Reply {
     let Some(name) = cmd.session.clone().filter(|n| crate::mqtt::peerlink::valid_node(n)) else {
         let result = FieldResult::error(BUS, "session", "invalid", "session must be [a-z0-9_-]{1,64}");
         return Reply::new(&cmd.id, cmd.session.clone(), vec![result]);
@@ -120,7 +114,6 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let peer_owner = app.peers.lock().unwrap().contains_key(&owner);
     let need_tv = {
         let mut sessions = app.sessions.lock().unwrap();
         match sessions.find(&owner, &name) {
@@ -128,7 +121,7 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
                 s.restore_due = None; // started again during the restore delay
                 s.tv_was_on.is_none()
             }
-            None if cmd.action == crate::mqtt::peerlink::Action::Apply => return unknown_session(cmd),
+            None if cmd.action == crate::cec::messages::Action::Apply => return unknown_session(cmd),
             None => {
                 sessions.list.push(Session {
                     owner: owner.clone(),
@@ -136,9 +129,7 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
                     held: Vec::new(),
                     tv_was_on: None,
                     restore_due: None,
-                    peer_owner,
                     last_cmd: Vec::new(),
-                    owner_offline_since: None,
                     restoring: false,
                 });
                 true
@@ -220,7 +211,7 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
     Reply::new(&cmd.id, Some(name), results)
 }
 
-pub async fn end(app: &Arc<App>, cmd: &Command) -> Reply {
+pub async fn end(app: &Arc<HdmiPort>, cmd: &Command) -> Reply {
     let name = cmd.session.clone().unwrap_or_default();
     let restore = cmd.restore.unwrap_or(true);
     let delay = cmd.delay_secs.unwrap_or(0).min(3600);
@@ -250,7 +241,7 @@ pub async fn end(app: &Arc<App>, cmd: &Command) -> Reply {
 }
 
 /// Restore at `due` (unix time) unless the session was started again in the meantime.
-async fn restore_when_due(app: Arc<App>, owner: String, name: String, due: u64) {
+async fn restore_when_due(app: Arc<HdmiPort>, owner: String, name: String, due: u64) {
     tokio::time::sleep(Duration::from_secs(due.saturating_sub(now()))).await;
     let still_due = app.sessions.lock().unwrap().find(&owner, &name).is_some_and(|s| s.restore_due == Some(due));
     if still_due {
@@ -289,7 +280,7 @@ fn skip_reason(
 }
 
 /// Put back what the session changed and is still as the session left it.
-async fn restore_session(app: &Arc<App>, owner: &str, name: &str) -> Vec<FieldResult> {
+async fn restore_session(app: &Arc<HdmiPort>, owner: &str, name: &str) -> Vec<FieldResult> {
     let session = {
         let mut sessions = app.sessions.lock().unwrap();
         let Some(s) = sessions.find(owner, name).filter(|s| !s.restoring) else { return Vec::new() };
@@ -307,7 +298,7 @@ async fn restore_session(app: &Arc<App>, owner: &str, name: &str) -> Vec<FieldRe
     results
 }
 
-async fn restore_fields(app: &Arc<App>, owner: &str, name: &str, session: &Session) -> Vec<FieldResult> {
+async fn restore_fields(app: &Arc<HdmiPort>, owner: &str, name: &str, session: &Session) -> Vec<FieldResult> {
     let mut held = session.held.clone();
     held.sort_by_key(|h| RESTORE_ORDER.iter().position(|f| *f == h.field));
     let tv_to_standby =
@@ -361,7 +352,7 @@ fn target_for(device: &str, field: &str, value: Value) -> Target {
         "source" => t.source = text,
         "audio_input" => t.audio_input = text,
         "system_audio" => t.system_audio = text,
-        "volume" => t.volume = value.as_u64().map(|v| crate::mqtt::peerlink::Volume::Level(v.min(100) as u8)),
+        "volume" => t.volume = value.as_u64().map(|v| crate::cec::messages::Volume::Level(v.min(100) as u8)),
         _ => {}
     }
     t
@@ -373,8 +364,8 @@ fn session_event(
     what: &str,
     device: Option<&str>,
     field: Option<&str>,
-) -> crate::mqtt::peerlink::Event {
-    crate::mqtt::peerlink::Event {
+) -> crate::cec::messages::Event {
+    crate::cec::messages::Event {
         device: device.map(String::from),
         kind: "session".into(),
         value: Some(json!(what)),
@@ -387,7 +378,7 @@ fn session_event(
 
 /// Watches bus events for takeovers (design 3.7 rules 2 and 3) and owners that went away
 /// (rule 8). Delayed restores saved before a restart are scheduled again.
-pub async fn run(app: Arc<App>) {
+pub async fn run(app: Arc<HdmiPort>) {
     let pending: Vec<(String, String, u64)> = app
         .sessions
         .lock()
@@ -400,23 +391,19 @@ pub async fn run(app: Arc<App>) {
         app.spawn(restore_when_due(app.clone(), owner, name, due));
     }
     let mut events = app.events.subscribe();
-    let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
-        tokio::select! {
-            e = events.recv() => match e {
-                Ok(e) => {
-                    let taken = takeover(&app, &e);
-                    app.emit(taken);
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => log::warn!("sessions missed {n} events"),
-                Err(_) => return,
-            },
-            _ = tick.tick() => orphans(&app).await,
+        match events.recv().await {
+            Ok(e) => {
+                let taken = takeover(&app, &e);
+                app.emit(taken);
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => log::warn!("sessions missed {n} events"),
+            Err(_) => return,
         }
     }
 }
 
-fn takeover(app: &App, e: &crate::mqtt::peerlink::Event) -> Vec<crate::mqtt::peerlink::Event> {
+fn takeover(app: &HdmiPort, e: &crate::cec::messages::Event) -> Vec<crate::cec::messages::Event> {
     let (Some(device), Some(value)) = (&e.device, &e.value) else { return Vec::new() };
     if !restorable(&e.kind) && e.kind != "power" {
         return Vec::new();
@@ -458,29 +445,6 @@ fn takeover(app: &App, e: &crate::mqtt::peerlink::Event) -> Vec<crate::mqtt::pee
     out
 }
 
-async fn orphans(app: &Arc<App>) {
-    let timeout = Duration::from_secs(app.port().orphan_timeout_secs);
-    let due: Vec<(String, String)> = {
-        let peers = app.peers.lock().unwrap();
-        let mut sessions = app.sessions.lock().unwrap();
-        sessions
-            .list
-            .iter_mut()
-            .filter(|s| !s.restoring)
-            .filter_map(|s| {
-                // An owner whose announcement is gone (uninstalled) counts as offline too.
-                let offline = s.peer_owner && peers.get(&s.owner).is_none_or(|p| !p.online);
-                s.owner_offline_since = if offline { s.owner_offline_since.or(Some(Instant::now())) } else { None };
-                s.owner_offline_since.filter(|t| t.elapsed() >= timeout).map(|_| (s.owner.clone(), s.name.clone()))
-            })
-            .collect()
-    };
-    for (owner, name) in due {
-        log::info!("session {owner}/{name}: owner gone for {}s, restoring", timeout.as_secs());
-        restore_session(app, &owner, &name).await;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,15 +453,15 @@ mod tests {
         Held { device: device.into(), field: field.into(), saved: Some(saved), set, taken_over: false }
     }
 
-    fn app_with_session(last_cmd_ago: Duration) -> Arc<App> {
+    fn app_with_session(last_cmd_ago: Duration) -> Arc<HdmiPort> {
         let dir = std::env::temp_dir().join(format!(
             "mediadeck-session-{}-{}",
             std::process::id(),
-            crate::cec::gateway::now_millis()
+            crate::cec::port::now_millis()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let settings = crate::application::settings::in_memory(Default::default());
-        let app = App::new(
+        let app = HdmiPort::new(
             0,
             "/dev/cec0".into(),
             "p".into(),
@@ -514,22 +478,20 @@ mod tests {
             ],
             tv_was_on: Some(false),
             restore_due: None,
-            peer_owner: true,
             restoring: false,
             last_cmd: vec![
                 ("audio".into(), Instant::now() - last_cmd_ago),
                 (BUS.into(), Instant::now() - last_cmd_ago),
             ],
-            owner_offline_since: None,
         });
         app
     }
 
-    fn ev(device: &str, kind: &str, value: Value, origin: &str) -> crate::mqtt::peerlink::Event {
+    fn ev(device: &str, kind: &str, value: Value, origin: &str) -> crate::cec::messages::Event {
         crate::cec::catalog::event(device, kind, value, origin)
     }
 
-    fn taken(app: &App) -> Vec<String> {
+    fn taken(app: &HdmiPort) -> Vec<String> {
         let sessions = app.sessions.lock().unwrap();
         sessions.list[0].held.iter().filter(|h| h.taken_over).map(|h| h.field.clone()).collect()
     }
@@ -562,7 +524,7 @@ mod tests {
         takeover(&app, &ev("audio", "power", json!("standby"), "homeassistant"));
         assert_eq!(taken(&app), ["power"]);
         let target = target_for("audio", "volume", json!(30));
-        assert_eq!(target.volume, Some(crate::mqtt::peerlink::Volume::Level(30)));
+        assert_eq!(target.volume, Some(crate::cec::messages::Volume::Level(30)));
     }
 
     #[test]

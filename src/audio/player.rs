@@ -227,16 +227,20 @@ pub struct NetState {
     pub playing: AtomicBool,
     /// Phone paused by network playback, resumed when it ends.
     pub resume: Mutex<Option<String>>,
+    /// The URL that plays: a video that takes the sound starts it again afterwards.
+    pub uri: Mutex<String>,
 }
 
-/// Network playback (DLNA / Home Assistant / Music Assistant): HTTP URL → decode → ALSA.
-pub fn run_network(app: Arc<App>, player: Arc<Player>, uri: String, lease: Lease) {
+/// Network playback (DLNA / Home Assistant / Music Assistant): HTTP URL → decode → ALSA,
+/// from `from_ms` on.
+pub fn run_network(app: Arc<App>, player: Arc<Player>, uri: String, lease: Lease, from_ms: u64) {
     let net = player.net.clone();
     app.playback_starting();
     net.playing.store(true, Ordering::Relaxed);
-    net.position_ms.store(0, Ordering::Relaxed);
+    net.position_ms.store(from_ms, Ordering::Relaxed);
     net.duration_ms.store(0, Ordering::Relaxed);
-    if let Err(e) = play_url(&app, &player, &uri, &net, &lease) {
+    net.uri.lock().unwrap().clone_from(&uri);
+    if let Err(e) = play_url(&app, &player, &uri, &net, &lease, from_ms) {
         log::warn!("network playback failed: {e}");
     }
     player.output.release(&lease);
@@ -263,7 +267,35 @@ pub fn run_network(app: Arc<App>, player: Arc<Player>, uri: String, lease: Lease
     }
 }
 
-fn play_url(app: &Arc<App>, player: &Arc<Player>, uri: &str, net: &NetState, lease: &Lease) -> Result<(), String> {
+/// Music a video interrupted plays again from where it stopped, when nothing else took the
+/// sound meanwhile.
+pub fn resume_network(app: &Arc<App>, player: &Arc<Player>, uri: String, from_ms: u64) {
+    let (lease, _) = player.output.claim(Source::Network, None);
+    player.net.paused.store(false, Ordering::Relaxed);
+    player.net.playing.store(true, Ordering::Relaxed);
+    app.update_status(player, |s| {
+        if let Some(n) = s.network.as_mut() {
+            n.state = "PLAYING".into();
+        }
+    });
+    log::info!("network music goes on after the video, at {} s", from_ms / 1000);
+    let (app, player) = (app.clone(), player.clone());
+    let res = std::thread::Builder::new()
+        .name("net-audio".into())
+        .spawn(move || run_network(app, player, uri, lease, from_ms));
+    if let Err(e) = res {
+        log::error!("cannot start network audio thread: {e}");
+    }
+}
+
+fn play_url(
+    app: &Arc<App>,
+    player: &Arc<Player>,
+    uri: &str,
+    net: &NetState,
+    lease: &Lease,
+    mut from_ms: u64,
+) -> Result<(), String> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
     use symphonia::core::formats::FormatOptions;
@@ -340,6 +372,7 @@ fn play_url(app: &Arc<App>, player: &Arc<Player>, uri: &str, net: &NetState, lea
         if packet.track_id() != track.id {
             continue;
         }
+        let ts = packet.ts();
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
@@ -350,6 +383,16 @@ fn play_url(app: &Arc<App>, player: &Arc<Player>, uri: &str, net: &NetState, lea
         // A stream from the network sizes the buffers: refuse what no sound card plays.
         if !(1..=MAX_CHANNELS).contains(&ch) || !(MIN_RATE..=MAX_RATE).contains(&spec.rate) {
             break Err(format!("unsupported format: {} Hz, {ch} channels", spec.rate));
+        }
+        // Going on after a video: decode up to where the music stopped, without playing it.
+        if from_ms > 0 {
+            let at = track.codec_params.time_base.map(|tb| tb.calc_time(ts));
+            match at.map(|t| t.seconds * 1000 + (t.frac * 1000.0) as u64) {
+                Some(at) if at < from_ms => continue,
+                Some(_) => frames_played = from_ms * spec.rate as u64 / 1000,
+                None => {}
+            }
+            from_ms = 0;
         }
         // New buffer when the packet is bigger or the format changed (a mismatch panics).
         if sbuf_spec != Some(spec) || sbuf.as_ref().is_none_or(|b| b.capacity() < decoded.capacity() * ch as usize) {

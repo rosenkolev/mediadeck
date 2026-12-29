@@ -6,7 +6,7 @@
 
 use crate::cec::catalog::{Found, Model, BOARD_AUDIO, PHYS_INVALID};
 use crate::cec::device::CecDevice;
-use crate::cec::gateway::{App, Level, Problem};
+use crate::cec::port::{HdmiPort, Level, Problem};
 use crate::cec::sys::{self, AdapterEvent, Msg};
 use crate::domain::cec::msg::*;
 use std::collections::{HashMap, HashSet};
@@ -178,23 +178,23 @@ impl<F: FnMut()> Drop for OnDrop<F> {
 
 // ---------------------------------------------------------------- sending helpers
 
-fn gap_for(app: &App, la: u8) -> u64 {
+fn gap_for(app: &HdmiPort, la: u8) -> u64 {
     let port = app.port();
     let model = app.model.lock().unwrap();
     let vendor = model.id_of(la).and_then(|id| model.devices.get(&id).and_then(|d| d.vendor));
     crate::domain::cec::quirks::for_vendor(vendor, &port.quirks).min_gap_ms
 }
 
-pub async fn send(app: &App, to: u8, data: &[u8]) -> Result<(), CecError> {
+pub async fn send(app: &HdmiPort, to: u8, data: &[u8]) -> Result<(), CecError> {
     app.bus.send_as(app.bus.own_la(), to, data, gap_for(app, to)).await
 }
 
-pub async fn request(app: &App, to: u8, data: &[u8], reply: u8) -> Result<Msg, CecError> {
+pub async fn request(app: &HdmiPort, to: u8, data: &[u8], reply: u8) -> Result<Msg, CecError> {
     app.bus.request_as(app.bus.own_la(), to, data, reply, gap_for(app, to), Duration::from_secs(1)).await
 }
 
 /// Press and release a remote key on a device.
-pub async fn key(app: &App, to: u8, code: u8, operand: Option<u8>) -> Result<(), CecError> {
+pub async fn key(app: &HdmiPort, to: u8, code: u8, operand: Option<u8>) -> Result<(), CecError> {
     let mut press = vec![USER_CONTROL_PRESSED, code];
     press.extend(operand);
     send(app, to, &press).await?;
@@ -204,7 +204,7 @@ pub async fn key(app: &App, to: u8, code: u8, operand: Option<u8>) -> Result<(),
 // ---------------------------------------------------------------- tasks
 
 /// Give up the logical addresses and close the adapter (the port is stopped).
-pub fn close(app: &App) {
+pub fn close(app: &HdmiPort) {
     if let Some(adapter) = app.bus.adapter.lock().unwrap().take() {
         let _ = adapter.claim("", &[]);
     }
@@ -214,7 +214,7 @@ pub fn close(app: &App) {
     app.model.lock().unwrap().own_las.clear();
 }
 
-pub async fn run(app: Arc<App>) {
+pub async fn run(app: Arc<HdmiPort>) {
     app.spawn(poll_power(app.clone()));
     app.spawn(rescan(app.clone()));
     let mut adapters = app.discovery.get().map(|d| d.watch(&["cec"]));
@@ -267,7 +267,7 @@ pub async fn run(app: Arc<App>) {
     }
 }
 
-fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<dyn CecDevice>> {
+fn open(app: &Arc<HdmiPort>, device: &str) -> std::io::Result<Arc<dyn CecDevice>> {
     let cfg = app.cfg();
     let port = app.port();
     let adapter = app.devices.open(device)?;
@@ -358,7 +358,7 @@ fn busy_problem(hdmi: u32, device: &str, why: &str) -> Problem {
 }
 
 /// Read messages and adapter events until the adapter fails.
-async fn read(app: &Arc<App>, adapter: &dyn CecDevice) -> std::io::Result<()> {
+async fn read(app: &Arc<HdmiPort>, adapter: &dyn CecDevice) -> std::io::Result<()> {
     update_addresses(app, adapter);
     loop {
         tokio::select! {
@@ -371,7 +371,7 @@ async fn read(app: &Arc<App>, adapter: &dyn CecDevice) -> std::io::Result<()> {
     }
 }
 
-fn on_receive(app: &Arc<App>, m: &Msg) {
+fn on_receive(app: &Arc<HdmiPort>, m: &Msg) {
     if app.bus.complete(m) {
         return;
     }
@@ -485,7 +485,7 @@ fn answers(model: &Model, m: &Msg) -> Vec<(u8, u8, Vec<u8>)> {
 /// Physical and logical addresses changed (TV on or off, claim finished). Some adapters see
 /// the hot-plug signal flap every few seconds: that rescans at most once a minute, logs at
 /// debug level after the first time, and reports a problem only when it lasts.
-fn update_addresses(app: &Arc<App>, adapter: &dyn CecDevice) {
+fn update_addresses(app: &Arc<HdmiPort>, adapter: &dyn CecDevice) {
     let phys = adapter.phys().unwrap_or(PHYS_INVALID);
     let log_addrs = adapter.log_addrs().ok();
     let las = log_addrs.as_ref().map(|l| l.claimed()).unwrap_or_default();
@@ -594,7 +594,7 @@ fn hpd_problem() -> Problem {
 
 /// Poll every logical address: find new devices, notice gone ones. At start, every 10
 /// minutes and when asked.
-async fn rescan(app: Arc<App>) {
+async fn rescan(app: Arc<HdmiPort>) {
     loop {
         tokio::select! {
             _ = app.bus.rescan.notified() => {}
@@ -627,7 +627,7 @@ async fn rescan(app: Arc<App>) {
 
 /// Ask the power of `cec.power_poll` devices, and a receiver's volume and mute. A device that
 /// does not answer is asked for its power only every fifth round until it answers (design 7.2).
-async fn poll_power(app: Arc<App>) {
+async fn poll_power(app: Arc<HdmiPort>) {
     let mut round = 0u64;
     loop {
         round = round.wrapping_add(1);
@@ -657,7 +657,7 @@ async fn poll_power(app: Arc<App>) {
 }
 
 /// Identify a device and test what it can do.
-pub async fn probe(app: Arc<App>, la: u8) {
+pub async fn probe(app: Arc<HdmiPort>, la: u8) {
     if !app.bus.probing.lock().unwrap().insert(la) {
         return;
     }
@@ -687,7 +687,7 @@ pub async fn probe(app: Arc<App>, la: u8) {
     app.emit(Vec::new());
 }
 
-async fn probe_cap(app: &App, id: &str, la: u8, ask: &[u8], reply: u8, cap: &str) {
+async fn probe_cap(app: &HdmiPort, id: &str, la: u8, ask: &[u8], reply: u8, cap: &str) {
     match request(app, la, ask, reply).await {
         Ok(_) => app.model.lock().unwrap().confirm_cap(id, cap),
         Err(CecError::FeatureAbort(ABORT_UNRECOGNIZED)) => app.model.lock().unwrap().remove_cap(id, cap),
@@ -697,7 +697,7 @@ async fn probe_cap(app: &App, id: &str, la: u8, ask: &[u8], reply: u8, cap: &str
 
 /// CEC 2.0 "Set Audio Volume Level" support, from Report Features. CEC 1.4 receivers do
 /// not answer: steps only.
-async fn probe_absolute_volume(app: &App, id: &str, la: u8) {
+async fn probe_absolute_volume(app: &HdmiPort, id: &str, la: u8) {
     if let Ok(m) = request(app, la, &[GIVE_FEATURES], REPORT_FEATURES).await {
         if has_set_audio_volume_level(m.params()) {
             app.model.lock().unwrap().confirm_cap(id, "volume_absolute");
@@ -714,7 +714,7 @@ fn has_set_audio_volume_level(params: &[u8]) -> bool {
 }
 
 /// Second handle in monitor mode: messages between other devices (design 8.1).
-async fn monitor(app: Arc<App>, device: String) {
+async fn monitor(app: Arc<HdmiPort>, device: String) {
     // Started again with the adapter after this ends.
     let _restart = OnDrop(|| app.bus.monitor_started.store(false, Ordering::Relaxed));
     let adapter = match app.devices.open(&device).and_then(|a| a.set_mode(sys::MODE_MONITOR_ALL).map(|_| a)) {

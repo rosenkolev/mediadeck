@@ -362,9 +362,9 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   web, MQTT, DLNA, checks and start-up code use its methods (`watch`, `request_checks`,
   `player`, `stop_all`, `preempt_phone`, ...). They get the `Bluetooth` handle themselves instead
   of through the sound.
-- **The HDMI ports behind their handle.** The fields of the gateway's `App` are private to `cec`.
+- **The HDMI ports behind their handle.** The fields of `cec::port::HdmiPort` are private to `cec`.
   The web, MQTT, phone keys and start-up code use its methods (`state`, `catalog`,
-  `rename_device`, `forget_device`, `key_targets`, `peers`, ...). What only the MQTT side
+  `rename_device`, `forget_device`, `key_targets`, ...). What only the MQTT side
   needs (the port's link, the broker, what was published) is `mqtt::cec::PortMqtt`, private to
   `mqtt`.
 - **State with the part that uses it.** `Players` keeps what all players share: when outputs
@@ -408,7 +408,7 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
 - **One MQTT connection** (`mqtt/hub.rs`). The sound and each HDMI port are parts of it and get the
   messages of their own subscriptions. Its last will marks the board offline. Every Home Assistant
   entity of a port lists that topic first, then the port's own availability, which the port sets
-  offline when it stops; peers still read the port's topic. If MediaDeck crashes, a port's own
+  offline when it stops; other programs still read the port's topic. If MediaDeck crashes, a port's own
   topic stays "online", but its entities still go unavailable through the board's topic.
 - **Modules** ([ADR 0003](adr/0003-modules-and-plugins.md)). Bluetooth, Sound cards, DLNA,
   HDMI-CEC, Display and MQTT each have a switch under their own settings key (`bluetooth.enabled`,
@@ -420,7 +420,8 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   starts a Module again when its connection settings change (Bluetooth adapter, quality or pairing agent, the
   MQTT broker). The page has a Modules card in Settings and Module states in System; the API is
   `GET`/`PUT /api/modules`, with each Module's state in `/api/state`. Turning MQTT off publishes
-  "offline", so Home Assistant entities show as unavailable and stay. DLNA's routes answer 404
+  "offline", so Home Assistant entities show as unavailable and stay. A Module's own entities list
+  its running state (`modules` in the sound's state) as a second availability. DLNA's routes answer 404
   while it is off. Sound cards off closes every card and reports that Sources play on nothing.
 - **Contributions and page parts.** A running Module lists what it adds: Bluetooth a Source
   (phones) and a Trigger (phone keys), Sound cards an Output per output that is on, DLNA a Source
@@ -439,7 +440,7 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   port; the HDMI ports serve it (`cec/activities.rs`). Two built-in Activities over the TVs and
   receivers HDMI-CEC finds: **Music** (on each port, the receiver plays the board without waking
   the TV; with no receiver, the TV turns on and shows the board) and **All off** (every TV and
-  receiver to standby). Each runs as a gateway Session owned by `activities`, so it saves what it
+  receiver to standby). Each runs as an HDMI port Session owned by `activities`, so it saves what it
   changes and survives a restart; which one runs is read back from the Sessions. Switching starts
   the new one first, then ends the old one: what both hold is never put back in between. Ending
   one puts back what it changed; ending All off leaves things off. Devices list their state as

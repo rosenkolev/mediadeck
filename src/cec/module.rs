@@ -1,14 +1,14 @@
 //! The HDMI-CEC Module: every HDMI port that is turned on runs while the Module is on.
 
 use crate::application::modules::{Inbox, Module, Running};
-use crate::cec::gateway::App;
+use crate::cec::port::HdmiPort;
 use crate::domain::modules::{Contribution, ContributionKind, ModuleId, PagePart, Place};
 use crate::domain::settings::Settings;
 use std::sync::Arc;
 
 pub struct HdmiCec {
     /// One gateway per HDMI port found at start.
-    pub ports: Vec<Arc<App>>,
+    pub ports: Vec<Arc<HdmiPort>>,
 }
 
 impl Module for HdmiCec {

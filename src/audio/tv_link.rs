@@ -8,9 +8,9 @@
 use crate::application::bluetooth::Command as PhoneCommand;
 use crate::audio::app::{App, Source};
 use crate::audio::players::Player;
+use crate::cec::messages::{Action, Command, Devices, Event, Info, Reply, State, Target};
 use crate::domain::players;
 use crate::domain::rules::{Event as RuleEvent, Trigger};
-use crate::mqtt::peerlink::{Action, Command, Devices, Event, Info, Reply, State, Target};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -474,8 +474,7 @@ fn report_volumes(app: &Arc<App>, ports: &BTreeMap<String, PortNow>, shown: &mut
         if shown.insert(link.gateway.clone(), volume) == Some(volume) {
             continue;
         }
-        let target =
-            Target { device, volume: Some(crate::mqtt::peerlink::Volume::Level(volume)), ..Default::default() };
+        let target = Target { device, volume: Some(crate::cec::messages::Volume::Level(volume)), ..Default::default() };
         let mut cmd = Command::new(id(), node(app), Action::Apply);
         cmd.reply = false;
         cmd.targets.push(target);
@@ -564,7 +563,7 @@ fn record(app: &App, gateway: &str, reply: &Reply) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mqtt::peerlink::{Device, Role};
+    use crate::cec::messages::{Device, Role};
     use std::sync::Mutex;
 
     /// TV ports that keep the commands they get.
@@ -582,7 +581,7 @@ mod tests {
                 base: "mediadeck/tv1".into(),
                 name: "Living room".into(),
                 version: String::new(),
-                peer_api: crate::mqtt::peerlink::PEER_API,
+                peer_api: crate::cec::messages::PEER_API,
                 url: String::new(),
                 host: String::new(),
             };
@@ -628,7 +627,7 @@ mod tests {
         show_volumes(&app);
         let commands = sent(&ports).await;
         assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].1.targets[0].volume, Some(crate::mqtt::peerlink::Volume::Level(40)));
+        assert_eq!(commands[0].1.targets[0].volume, Some(crate::cec::messages::Volume::Level(40)));
     }
 
     #[tokio::test(flavor = "current_thread")]

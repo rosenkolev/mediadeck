@@ -64,6 +64,7 @@ off opens no device and its parts of the page are hidden.
 | `delay_ms` | Extra delay, to line up with a slower output such as a TV |
 | `mixer` | Empty: software volume. `auto` or a control name (such as `DAC`): the card's hardware mixer |
 | `use_for` | `audio`: sound only. `video`: photos and video show on its screen and its sound plays here (one output at most). `control`: plays nothing, only its TV or receiver is controlled |
+| `lip_sync_ms` | The output set to `video`: its videos' sound plays this much later than the picture, -1000 to 1000 (negative: earlier). From the next video |
 
 Only plain ALSA device and mixer names are accepted; ALSA configuration strings, which could
 run programs, are refused.
@@ -87,7 +88,6 @@ numbers the adapters differently.
 | `power_poll_secs` | `30` | How often power, and a receiver's volume, are asked for |
 | `power_poll` | `["tv", "audio"]` | Devices whose power is asked for |
 | `settle_secs` | `10` | After a session's command, changes on that device count as its side effects |
-| `orphan_timeout_secs` | `600` | A session whose owner went offline is ended, and what it changed put back, after this long |
 | `key_buttons` | arrows, OK, back, home | Remote keys offered as Home Assistant buttons |
 | `quirks` | `{}` | Overrides per vendor id, for example `{"0000F0": {"min_gap_ms": 400}}` |
 | `disabled` | `[]` | Devices turned off with **Disable**, such as `["audio"]`: not on Home, in Activities or in Home Assistant |

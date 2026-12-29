@@ -276,6 +276,11 @@ impl Dlna {
                     m.picture = picture;
                 }
                 if let Some(kind) = picture {
+                    // A video in place of the music: the controller moved on, so the music
+                    // doesn't come back after it.
+                    if kind == Kind::Video && was_playing {
+                        self.player.output.stop_source(Source::Network);
+                    }
                     // A slideshow sends the next photo while one shows: it shows at once.
                     if was_showing || was_playing {
                         self.show(kind)?;
@@ -493,7 +498,7 @@ impl Dlna {
         log::info!("dlna play from {}", uri.split('/').nth(2).unwrap_or("?"));
         // Normal priority: HTTP and decoding may burst; only the output writers are real-time.
         let res =
-            std::thread::Builder::new().name("net-audio".into()).spawn(move || run_network(app, player, uri, lease));
+            std::thread::Builder::new().name("net-audio".into()).spawn(move || run_network(app, player, uri, lease, 0));
         if let Err(e) = res {
             log::error!("cannot start network audio thread: {e}");
         }

@@ -81,7 +81,8 @@ impl PlayerProcess for FakePlayer {
                     inner.told.lock().unwrap().push(serde_json::to_string(&command).unwrap_or_default());
                 }
                 let reply = match command {
-                    PlayerCommand::Probe { .. } => Some(PlayerEvent::Probed {
+                    PlayerCommand::Probe { uri } => Some(PlayerEvent::Probed {
+                        uri,
                         has_audio: !inner.silent_videos.load(Ordering::Relaxed),
                         has_video: true,
                         duration_ms: 90_000,

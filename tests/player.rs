@@ -104,7 +104,7 @@ fn the_player_shows_photos_plays_videos_and_says_what_happens() {
     assert_eq!(player.next(), PlayerEvent::Showing);
 
     player.tell(PlayerCommand::Probe { uri: video.clone() });
-    let PlayerEvent::Probed { has_audio, has_video, duration_ms } = player.next() else { panic!("no probe") };
+    let PlayerEvent::Probed { has_audio, has_video, duration_ms, .. } = player.next() else { panic!("no probe") };
     assert!(has_audio && has_video);
     assert!((1900..=2200).contains(&duration_ms), "{duration_ms}");
 
@@ -114,6 +114,7 @@ fn the_player_shows_photos_plays_videos_and_says_what_happens() {
         audio: Some("default".into()),
         volume: 40,
         position_ms: 1000,
+        lip_sync_ms: 100,
     });
     let mut decoder = None;
     let position_ms = loop {
@@ -142,6 +143,7 @@ fn the_player_shows_photos_plays_videos_and_says_what_happens() {
         audio: None,
         volume: 40,
         position_ms: 0,
+        lip_sync_ms: 0,
     });
     assert!(matches!(player.next(), PlayerEvent::Error { .. }), "a broken URL is an error, not a hang");
     player.tell(PlayerCommand::Ping);

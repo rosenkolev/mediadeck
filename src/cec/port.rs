@@ -1,13 +1,12 @@
-//! Shared state of the gateway.
+//! One HDMI port: its shared state.
 
 use crate::application::problems::Problems;
 use crate::application::settings::SettingsService;
 use crate::cec::catalog::Model;
+use crate::cec::messages::Event;
 use crate::domain::bluetooth::PhoneEvent;
 use crate::domain::settings::{Settings, TvPort};
-use crate::mqtt::peerlink::Event;
-use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -20,15 +19,8 @@ const DEVICE_NAME_CHARS: usize = 40;
 /// Problems of the whole board: they stay when a port stops.
 const BOARD_PROBLEMS: [&str; 3] = ["root", "bluetooth", "hid"];
 
-/// Another service on the peer channel.
-#[derive(Clone, Debug, Serialize)]
-pub struct Peer {
-    pub info: crate::mqtt::peerlink::Info,
-    pub online: bool,
-}
-
-/// One gateway per HDMI port: its own CEC adapter, catalog, sessions, MQTT entities and data folder.
-pub struct App {
+/// One per HDMI port: its own CEC adapter, catalog, sessions, MQTT entities and data folder.
+pub struct HdmiPort {
     /// The port: `/dev/cec{hdmi}` is HDMI `hdmi + 1`.
     pub(in crate::cec) hdmi: u32,
     /// The CEC adapter, e.g. /dev/cec0.
@@ -44,9 +36,8 @@ pub struct App {
     pub(in crate::cec) model: Mutex<Model>,
     pub(in crate::cec) bus: crate::cec::bus::Bus,
     pub(in crate::cec) sessions: Mutex<crate::cec::session::Sessions>,
-    pub(in crate::cec) peers: Mutex<BTreeMap<String, Peer>>,
     problems: Problems,
-    /// Bus events, to MQTT, sessions, the web UI and consumers inside the gateway.
+    /// Bus events, to MQTT, sessions, the web UI and consumers inside the port.
     pub(in crate::cec) events: broadcast::Sender<Event>,
     /// State changed: MQTT and the web UI publish again.
     pub(in crate::cec) changed: watch::Sender<u64>,
@@ -61,13 +52,13 @@ pub struct App {
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     /// Set by start(), cleared by stop().
     started: std::sync::atomic::AtomicBool,
-    /// Every port's gateway, set once the web server starts.
-    pub(in crate::cec) board: std::sync::OnceLock<Vec<Arc<App>>>,
+    /// Every HDMI port, set once the web server starts.
+    pub(in crate::cec) board: std::sync::OnceLock<Vec<Arc<HdmiPort>>>,
     /// Device events: the port opens its adapter again as soon as it comes back.
     pub(in crate::cec) discovery: std::sync::OnceLock<Arc<crate::application::discovery::Discovery>>,
 }
 
-impl App {
+impl HdmiPort {
     pub fn new(
         hdmi: u32,
         device: String,
@@ -75,7 +66,7 @@ impl App {
         data_dir: PathBuf,
         settings: Arc<SettingsService>,
         devices: Arc<dyn crate::cec::device::CecDevices>,
-    ) -> Arc<App> {
+    ) -> Arc<HdmiPort> {
         let fixed_id = std::env::var("GATEWAY_ID").ok().filter(|s| s.chars().count() >= 8 && hdmi == 0);
         let uid = fixed_id.unwrap_or_else(|| load_uid(&data_dir));
         let short: String = uid.chars().take(8).collect();
@@ -89,7 +80,7 @@ impl App {
             model.devices.insert(crate::cec::catalog::BOARD_AUDIO.into(), crate::cec::catalog::board_audio());
         }
         let sessions = crate::cec::session::Sessions::load(&data_dir.join("sessions.json"));
-        Arc::new(App {
+        Arc::new(HdmiPort {
             base: format!("mediadeck/{node}"),
             node,
             settings,
@@ -97,7 +88,6 @@ impl App {
             model: Mutex::new(model),
             bus: crate::cec::bus::Bus::default(),
             sessions: Mutex::new(sessions),
-            peers: Mutex::new(BTreeMap::new()),
             problems: Problems::default(),
             events: broadcast::channel(256).0,
             changed: watch::channel(0).0,
@@ -167,9 +157,8 @@ impl App {
         for task in self.tasks.lock().unwrap().drain(..) {
             task.abort();
         }
-        // Aborted tasks leave no marks: peers are seen again over MQTT, and delayed restores
-        // are scheduled again from sessions.json when the port starts.
-        self.peers.lock().unwrap().clear();
+        // Aborted tasks leave no marks: delayed restores are scheduled again from
+        // sessions.json when the port starts.
         self.sessions.lock().unwrap().clear_restoring();
         crate::cec::bus::close(self);
         crate::mqtt::cec::leave(self);
@@ -192,8 +181,8 @@ impl App {
     // ---------------------------------------------------------------- the handle
     // What the other modules (web, MQTT, phone keys, start-up) use; the fields stay inside cec.
 
-    /// The board's MQTT connection and every port's gateway, once at start.
-    pub fn connect(&self, hub: crate::mqtt::hub::Hub, board: Vec<Arc<App>>) {
+    /// The board's MQTT connection and every HDMI port, once at start.
+    pub fn connect(&self, hub: crate::mqtt::hub::Hub, board: Vec<Arc<HdmiPort>>) {
         self.mqtt.connect(hub);
         let _ = self.board.set(board);
     }
@@ -242,12 +231,12 @@ impl App {
     }
 
     /// The devices and their state, as the peer channel and the web page show them.
-    pub fn state(&self) -> crate::mqtt::peerlink::State {
+    pub fn state(&self) -> crate::cec::messages::State {
         self.model.lock().unwrap().state(self.bus.is_up())
     }
 
     /// The devices the user did not turn off.
-    pub fn catalog(&self) -> crate::mqtt::peerlink::Devices {
+    pub fn catalog(&self) -> crate::cec::messages::Devices {
         let catalog = self.model.lock().unwrap().catalog();
         self.shown(catalog).0
     }
@@ -255,8 +244,8 @@ impl App {
     /// The catalog split in the devices shown and those the user turned off.
     pub fn shown(
         &self,
-        mut catalog: crate::mqtt::peerlink::Devices,
-    ) -> (crate::mqtt::peerlink::Devices, Vec<crate::mqtt::peerlink::Device>) {
+        mut catalog: crate::cec::messages::Devices,
+    ) -> (crate::cec::messages::Devices, Vec<crate::cec::messages::Device>) {
         let port = self.port();
         let (off, on) = catalog.devices.into_iter().partition(|d| port.disabled(&d.id));
         catalog.devices = on;
@@ -293,7 +282,7 @@ impl App {
     }
 
     /// Forget a device until it is seen again; what it was, if there was one.
-    pub fn forget_device(&self, id: &str) -> Option<crate::mqtt::peerlink::Device> {
+    pub fn forget_device(&self, id: &str) -> Option<crate::cec::messages::Device> {
         let mut model = self.model.lock().unwrap();
         let catalog = model.catalog();
         model.devices.remove(id).and_then(|_| catalog.devices.into_iter().find(|d| d.id == id))
@@ -315,45 +304,13 @@ impl App {
         (volume, other)
     }
 
-    /// Other services on the peer channel.
-    pub fn peers(&self) -> Vec<Peer> {
-        self.peers.lock().unwrap().values().cloned().collect()
-    }
-
-    pub fn peer(&self, node: &str) -> Option<Peer> {
-        self.peers.lock().unwrap().get(node).cloned()
-    }
-
-    /// A peer announced itself (again).
-    pub fn set_peer(&self, peer: Peer) {
-        self.peers.lock().unwrap().insert(peer.info.node.clone(), peer);
-        self.notify();
-    }
-
-    pub fn forget_peer(&self, node: &str) {
-        self.peers.lock().unwrap().remove(node);
-        self.notify();
-    }
-
-    /// The peer whose topics are under `base`.
-    pub fn peer_at(&self, base: &str) -> Option<String> {
-        self.peers.lock().unwrap().values().find(|p| p.info.base == base).map(|p| p.info.node.clone())
-    }
-
-    pub fn set_peer_online(&self, node: &str, online: bool) {
-        if let Some(p) = self.peers.lock().unwrap().get_mut(node) {
-            p.online = online;
-        }
-        self.notify();
-    }
-
-    /// Every port's gateway.
-    pub fn ports(self: &Arc<Self>) -> Vec<Arc<App>> {
+    /// Every HDMI port.
+    pub fn ports(self: &Arc<Self>) -> Vec<Arc<HdmiPort>> {
         self.board.get().cloned().unwrap_or_else(|| vec![self.clone()])
     }
 
     /// The port that gets phone keys: the first one running.
-    pub fn keys_port(self: &Arc<Self>) -> Arc<App> {
+    pub fn keys_port(self: &Arc<Self>) -> Arc<HdmiPort> {
         let ports = self.ports();
         ports.iter().find(|a| a.running()).unwrap_or(&ports[0]).clone()
     }
@@ -363,7 +320,7 @@ impl App {
         self.ports().iter().for_each(|a| a.set_problem(p.clone()));
     }
 
-    /// This port's name: the gateway name, plus " HDMI N" when the board has more than one port.
+    /// This port's name: the board's name, plus " HDMI N" when the board has more than one port.
     pub fn name(&self) -> String {
         let name = self.cfg().name.clone();
         if self.hdmi == 0 && self.board.get().is_none_or(|b| b.len() < 2) {
@@ -438,19 +395,19 @@ impl App {
         self.problems.all()
     }
 
-    pub fn info(&self) -> crate::mqtt::peerlink::Info {
+    pub fn info(&self) -> crate::cec::messages::Info {
         let cfg = self.cfg();
         let url = crate::net::local_ip()
             .map(|ip| format!("http://{}/tv/#cec{}", std::net::SocketAddr::new(ip, cfg.web.port), self.hdmi))
             .unwrap_or_default();
-        crate::mqtt::peerlink::Info {
+        crate::cec::messages::Info {
             app: "mediadeck-tv".into(),
-            role: crate::mqtt::peerlink::Role::Gateway,
+            role: crate::cec::messages::Role::Gateway,
             node: self.node.clone(),
             base: self.base.clone(),
             name: self.name(),
             version: crate::VERSION.into(),
-            peer_api: crate::mqtt::peerlink::PEER_API,
+            peer_api: crate::cec::messages::PEER_API,
             url,
             host: String::new(),
         }
@@ -495,14 +452,13 @@ impl App {
             "disabled": disabled,
             "state": model.state(self.bus.is_up()),
             "sessions": self.sessions.lock().unwrap().list(),
-            "peers": self.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
             "problems": self.problems(),
         })
     }
 }
 
 /// Phones connecting and disconnecting, as `phone` events of the port that gets the keys.
-pub async fn report_phones(main: Arc<App>, mut events: tokio::sync::broadcast::Receiver<PhoneEvent>) {
+pub async fn report_phones(main: Arc<HdmiPort>, mut events: tokio::sync::broadcast::Receiver<PhoneEvent>) {
     use tokio::sync::broadcast::error::RecvError;
     loop {
         let (phone, connected) = match events.recv().await {
@@ -516,7 +472,7 @@ pub async fn report_phones(main: Arc<App>, mut events: tokio::sync::broadcast::R
         }
         log::info!("phone \"{}\" {}", phone.name, if connected { "connected" } else { "disconnected" });
         let value = serde_json::json!({ "phone": phone.name, "connected": connected });
-        let event = crate::mqtt::peerlink::Event { kind: "phone".into(), value: Some(value), ..Default::default() };
+        let event = crate::cec::messages::Event { kind: "phone".into(), value: Some(value), ..Default::default() };
         main.keys_port().emit(vec![event]);
     }
 }

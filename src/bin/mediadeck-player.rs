@@ -48,6 +48,8 @@ struct Player {
     audio_sink: String,
     pipeline: Option<gst::Element>,
     now: Now,
+    /// The photo or video that shows, for its errors.
+    uri: String,
     last_report: Instant,
 }
 
@@ -109,6 +111,7 @@ impl Player {
 
     /// A black picture: the display stays held, so HDMI sound keeps its signal.
     fn black(&mut self) -> Result<(), String> {
+        self.uri.clear();
         let pipeline = gst::Pipeline::new();
         let src = gst::ElementFactory::make("videotestsrc")
             .property_from_str("pattern", "black")
@@ -150,7 +153,14 @@ impl Player {
         self.start(pipeline.upcast(), Now::Photo)
     }
 
-    fn video(&mut self, uri: &str, audio: Option<&str>, volume: u8, position_ms: u64) -> Result<(), String> {
+    fn video(
+        &mut self,
+        uri: &str,
+        audio: Option<&str>,
+        volume: u8,
+        position_ms: u64,
+        lip_sync_ms: i32,
+    ) -> Result<(), String> {
         let playbin = gst::ElementFactory::make("playbin3").property("uri", uri).build().map_err(|e| e.to_string())?;
         if let Some(bin) = playbin.downcast_ref::<gst::Bin>() {
             // Say which video decoder GStreamer picked: hardware or software.
@@ -165,6 +175,8 @@ impl Player {
         playbin.set_property("video-sink", self.video_sink()?);
         playbin.set_property("audio-sink", self.audio_sink(audio)?);
         playbin.set_property("volume", linear(volume));
+        // playsink delays the picture for a positive av-offset and the sound for a negative one.
+        playbin.set_property("av-offset", -i64::from(lip_sync_ms) * 1_000_000);
         self.stop();
         if position_ms > 0 {
             // Start where it stopped: open paused, seek, then play.
@@ -212,7 +224,7 @@ impl Player {
                     let message = format!("{} ({})", e.error(), e.debug().unwrap_or_default());
                     eprintln!("error: {message}");
                     self.stop();
-                    say(&PlayerEvent::Error { message: e.error().to_string() });
+                    say(&PlayerEvent::Error { message: e.error().to_string(), uri: std::mem::take(&mut self.uri) });
                     let _ = self.black();
                     return;
                 }
@@ -226,24 +238,30 @@ impl Player {
     }
 
     fn handle(&mut self, command: PlayerCommand) {
-        let failed = |e: String| say(&PlayerEvent::Error { message: e });
+        let failed = |message: String, uri: String| say(&PlayerEvent::Error { message, uri });
         match command {
             PlayerCommand::Ping => say(&PlayerEvent::Pong),
             PlayerCommand::Probe { uri } => match probe(&uri) {
                 Ok(event) => say(&event),
-                Err(e) => failed(e),
+                Err(e) => failed(e, uri),
             },
             PlayerCommand::Photo { uri } => match self.photo(&uri) {
-                Ok(()) => say(&PlayerEvent::Showing),
+                Ok(()) => {
+                    self.uri = uri;
+                    say(&PlayerEvent::Showing);
+                }
                 Err(e) => {
-                    failed(e);
+                    failed(e, uri);
                     let _ = self.black();
                 }
             },
-            PlayerCommand::Video { uri, audio, volume, position_ms } => {
-                if let Err(e) = self.video(&uri, audio.as_deref(), volume, position_ms) {
-                    failed(e);
-                    let _ = self.black();
+            PlayerCommand::Video { uri, audio, volume, position_ms, lip_sync_ms } => {
+                match self.video(&uri, audio.as_deref(), volume, position_ms, lip_sync_ms) {
+                    Ok(()) => self.uri = uri,
+                    Err(e) => {
+                        failed(e, uri);
+                        let _ = self.black();
+                    }
                 }
             }
             PlayerCommand::Pause => {
@@ -268,7 +286,7 @@ impl Player {
             }
             PlayerCommand::Black => {
                 if let Err(e) = self.black() {
-                    failed(e);
+                    failed(e, String::new());
                 }
             }
             PlayerCommand::Volume { volume } => {
@@ -303,6 +321,7 @@ fn probe(uri: &str) -> Result<PlayerEvent, String> {
         gstreamer_pbutils::Discoverer::new(gst::ClockTime::from_seconds(PROBE_TIMEOUT)).map_err(|e| e.to_string())?;
     let info = discoverer.discover_uri(uri).map_err(|e| format!("cannot open the video: {e}"))?;
     Ok(PlayerEvent::Probed {
+        uri: uri.to_string(),
         has_audio: !info.audio_streams().is_empty(),
         has_video: !info.video_streams().is_empty(),
         duration_ms: ms(info.duration()),
@@ -467,6 +486,7 @@ fn main() {
         audio_sink: std::env::var("MEDIADECK_AUDIO_SINK").unwrap_or_else(|_| "alsasink".into()),
         pipeline: None,
         now: Now::Black,
+        uri: String::new(),
         last_report: Instant::now(),
     };
     if let Some(c) = connector {

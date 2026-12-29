@@ -81,6 +81,9 @@ pub enum PlayerCommand {
         audio: Option<String>,
         volume: u8,
         position_ms: u64,
+        /// The sound plays this much later than the picture (negative: earlier).
+        #[serde(default)]
+        lip_sync_ms: i32,
     },
     /// Pause, keeping the picture and the sound device.
     Pause,
@@ -105,7 +108,9 @@ pub enum PlayerEvent {
         #[serde(default)]
         decoders: Vec<String>,
     },
+    /// What `Probe` found about `uri`.
     Probed {
+        uri: String,
         has_audio: bool,
         has_video: bool,
         duration_ms: u64,
@@ -125,8 +130,11 @@ pub enum PlayerEvent {
     },
     /// The video played to its end.
     Ended,
+    /// `uri`: the photo or video it is about; empty when the player can't tell.
     Error {
         message: String,
+        #[serde(default)]
+        uri: String,
     },
     Pong,
 }
@@ -304,13 +312,20 @@ mod tests {
 
     #[test]
     fn commands_and_events_are_one_json_object_each() {
-        let cmd = PlayerCommand::Video { uri: "http://a/b.mp4".into(), audio: None, volume: 40, position_ms: 0 };
+        let cmd = PlayerCommand::Video {
+            uri: "http://a/b.mp4".into(),
+            audio: None,
+            volume: 40,
+            position_ms: 0,
+            lip_sync_ms: 0,
+        };
         let line = serde_json::to_string(&cmd).unwrap();
         assert!(line.starts_with(r#"{"cmd":"video""#));
         assert_eq!(serde_json::from_str::<PlayerCommand>(&line).unwrap(), cmd);
         let ev: PlayerEvent =
-            serde_json::from_str(r#"{"event":"probed","has_audio":true,"has_video":true,"duration_ms":5}"#).unwrap();
-        assert_eq!(ev, PlayerEvent::Probed { has_audio: true, has_video: true, duration_ms: 5 });
+            serde_json::from_str(r#"{"event":"probed","uri":"u","has_audio":true,"has_video":true,"duration_ms":5}"#)
+                .unwrap();
+        assert_eq!(ev, PlayerEvent::Probed { uri: "u".into(), has_audio: true, has_video: true, duration_ms: 5 });
         let ready: PlayerEvent = serde_json::from_str(r#"{"event":"ready"}"#).unwrap();
         assert_eq!(ready, PlayerEvent::Ready { decoders: vec![] });
     }

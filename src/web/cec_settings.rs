@@ -67,7 +67,6 @@ pub struct CecView {
     pub power_poll_secs: u64,
     pub power_poll: Vec<String>,
     pub settle_secs: u64,
-    pub orphan_timeout_secs: u64,
 }
 
 impl Default for TvPage {
@@ -96,7 +95,6 @@ impl From<&TvPort> for CecView {
             power_poll_secs: p.power_poll_secs,
             power_poll: p.power_poll.clone(),
             settle_secs: p.settle_secs,
-            orphan_timeout_secs: p.orphan_timeout_secs,
         }
     }
 }
@@ -141,7 +139,6 @@ impl TvPage {
         p.power_poll_secs = c.power_poll_secs;
         p.power_poll = c.power_poll.clone();
         p.settle_secs = c.settle_secs;
-        p.orphan_timeout_secs = c.orphan_timeout_secs;
         p.key_buttons = self.ha.key_buttons.clone();
         p.quirks = self.quirks.clone();
     }

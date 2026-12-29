@@ -1,8 +1,10 @@
 //! MQTT with Home Assistant discovery.
 
 use crate::application::bluetooth::{Bluetooth, Command};
+use crate::application::modules::Modules;
 use crate::audio::app::App;
 use crate::checks::Level;
+use crate::domain::modules::{ModuleId, ModuleState};
 use crate::domain::players::output_id;
 use crate::mqtt::hub::{Hub, Link, Note};
 use rumqttc::QoS;
@@ -15,7 +17,7 @@ pub fn base(app: &App) -> String {
     format!("mediadeck/{}", crate::audio::tv_link::node(app))
 }
 
-pub async fn run(app: Arc<App>, hub: Hub, bluetooth: Arc<Bluetooth>) {
+pub async fn run(app: Arc<App>, hub: Hub, bluetooth: Arc<Bluetooth>, modules: Arc<Modules>) {
     let node = crate::audio::tv_link::node(&app);
     let base = base(&app);
     let (link, mut notes) = hub.join();
@@ -27,7 +29,7 @@ pub async fn run(app: Arc<App>, hub: Hub, bluetooth: Arc<Bluetooth>) {
         let link = link.clone();
         let topic = format!("{base}/state");
         let (node, base, announced) = (node.clone(), base.clone(), announced.clone());
-        let bluetooth = bluetooth.clone();
+        let (bluetooth, modules) = (bluetooth.clone(), modules.clone());
         tokio::spawn(async move {
             let mut rx = app.watch();
             let mut last = String::new();
@@ -42,7 +44,7 @@ pub async fn run(app: Arc<App>, hub: Hub, bluetooth: Arc<Bluetooth>) {
                     shape = now;
                     publish_discovery(&app, &link, &node, &base, &announced).await;
                 }
-                let payload = state_json(&app, &bluetooth);
+                let payload = state_json(&app, &bluetooth, &modules);
                 if payload != last {
                     link.publish(&topic, QoS::AtMostOnce, true, payload.clone()).await;
                     last = payload;
@@ -56,12 +58,18 @@ pub async fn run(app: Arc<App>, hub: Hub, bluetooth: Arc<Bluetooth>) {
             Note::Connected(broker) => {
                 app.clear_problem("mqtt");
                 app.set_mqtt_broker(Some(broker));
-                let (app, link, bluetooth) = (app.clone(), link.clone(), bluetooth.clone());
+                let (app, link, bluetooth, modules) = (app.clone(), link.clone(), bluetooth.clone(), modules.clone());
                 let (node, base, announced) = (node.clone(), base.clone(), announced.clone());
                 tokio::spawn(async move {
                     publish_discovery(&app, &link, &node, &base, &announced).await;
                     link.subscribe(format!("{base}/cmd/#"), QoS::AtLeastOnce).await;
-                    link.publish(format!("{base}/state"), QoS::AtMostOnce, true, state_json(&app, &bluetooth)).await;
+                    link.publish(
+                        format!("{base}/state"),
+                        QoS::AtMostOnce,
+                        true,
+                        state_json(&app, &bluetooth, &modules),
+                    )
+                    .await;
                 });
             }
             Note::Lost(problem) => {
@@ -171,7 +179,7 @@ fn on_screen(app: &App, payload: &str) {
     }
 }
 
-fn state_json(app: &App, bluetooth: &Bluetooth) -> String {
+fn state_json(app: &App, bluetooth: &Bluetooth, modules: &Modules) -> String {
     let player = app.phones_player();
     let st = player.status.lock().unwrap().clone();
     let phone_track = app.track();
@@ -205,6 +213,12 @@ fn state_json(app: &App, bluetooth: &Bluetooth) -> String {
         app.cfg().audio.outputs.iter().map(|o| (output_id(&o.device), json!(o.volume))).collect();
     let group_volumes: serde_json::Map<String, serde_json::Value> =
         app.cfg().audio.groups.iter().map(|g| (g.id.clone(), json!(g.volume))).collect();
+    // Which Modules run: their entities are unavailable while they don't.
+    let running: serde_json::Map<String, serde_json::Value> = modules
+        .states()
+        .into_iter()
+        .map(|(id, state)| (json!(id).as_str().unwrap_or_default().to_string(), json!(state == ModuleState::On)))
+        .collect();
     // Problems that need the user (info-level hints stay in the web UI).
     let problems: Vec<String> =
         app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
@@ -222,6 +236,7 @@ fn state_json(app: &App, bluetooth: &Bluetooth) -> String {
         "group_volumes": group_volumes,
         "screen": app.screen().map(|s| s.view().state).unwrap_or_default(),
         "screen_title": app.screen().map(|s| s.view().title).unwrap_or_default(),
+        "modules": running,
     })
     .to_string()
 }
@@ -284,6 +299,22 @@ async fn publish_discovery(
     };
     let state = format!("{base}/state");
     let mut entities: Vec<(&str, &str, serde_json::Value)> = Vec::new();
+    // Available while the board is online and `module` runs.
+    let of = |module: ModuleId, mut e: serde_json::Value| {
+        let id = json!(module);
+        if let Some(m) = e.as_object_mut() {
+            m.remove("availability_topic");
+        }
+        e["availability"] = json!([
+            { "topic": format!("{base}/availability") },
+            {
+                "topic": state,
+                "value_template": format!("{{{{ 'online' if value_json.modules.{} else 'offline' }}}}", id.as_str().unwrap_or_default()),
+            },
+        ]);
+        e["availability_mode"] = json!("all");
+        e
+    };
 
     // On: visible to new phones for the pairing window. Off: hidden again.
     let mut e = common("pairing_switch", "Pairing");
@@ -291,7 +322,7 @@ async fn publish_discovery(
     e["state_topic"] = json!(state);
     e["value_template"] = json!("{{ 'ON' if value_json.pairing else 'OFF' }}");
     e["icon"] = json!("mdi:bluetooth-connect");
-    entities.push(("switch", "pairing_switch", e));
+    entities.push(("switch", "pairing_switch", of(ModuleId::Bluetooth, e)));
 
     let mut e = common("volume", "Volume");
     e["command_topic"] = json!(format!("{base}/cmd/volume"));
@@ -311,7 +342,7 @@ async fn publish_discovery(
         e["state_topic"] = json!(state);
         e["value_template"] = json!(tpl);
         e["icon"] = json!(icon);
-        entities.push(("sensor", id, e));
+        entities.push(("sensor", id, if id == "phone" { of(ModuleId::Bluetooth, e) } else { e }));
     }
 
     // Setup problems: on when something needs the user; the text says what (details in the web UI).
@@ -334,13 +365,13 @@ async fn publish_discovery(
         e["command_topic"] = json!(format!("{base}/cmd/media"));
         e["payload_press"] = json!(action);
         e["icon"] = json!(icon);
-        entities.push(("button", action, e));
+        entities.push(("button", action, of(ModuleId::Bluetooth, e)));
     }
 
     let mut e = common("disconnect", "Disconnect phone");
     e["command_topic"] = json!(format!("{base}/cmd/disconnect"));
     e["icon"] = json!("mdi:bluetooth-off");
-    entities.push(("button", "disconnect", e));
+    entities.push(("button", "disconnect", of(ModuleId::Bluetooth, e)));
 
     // The screen: what it shows (off, black, starting, photo, playing, paused), and a way to clear it.
     let mut e = common("screen", "Screen");
@@ -349,12 +380,12 @@ async fn publish_discovery(
     e["json_attributes_topic"] = json!(state);
     e["json_attributes_template"] = json!("{{ {'title': value_json.screen_title} | tojson }}");
     e["icon"] = json!("mdi:television-play");
-    entities.push(("sensor", "screen", e));
+    entities.push(("sensor", "screen", of(ModuleId::Display, e)));
     let mut e = common("screen_off", "Screen off");
     e["command_topic"] = json!(format!("{base}/cmd/screen"));
     e["payload_press"] = json!("stop");
     e["icon"] = json!("mdi:television-stop");
-    entities.push(("button", "screen_off", e));
+    entities.push(("button", "screen_off", of(ModuleId::Display, e)));
 
     for (component, id) in REMOVED {
         let topic = format!("{prefix}/{component}/{node}/{id}/config");

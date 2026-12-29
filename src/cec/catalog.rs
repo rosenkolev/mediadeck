@@ -1,9 +1,9 @@
 //! What the gateway knows about the bus: devices with stable ids, their capabilities and
 //! live state. Turns received CEC messages into events. Pure: no I/O.
 
+use crate::cec::messages::{Cap, Capabilities, Choice, Confidence, Event, KeysCap, Options, VolumeCap};
 use crate::cec::sys::Msg;
 use crate::domain::cec::msg::*;
-use crate::mqtt::peerlink::{Cap, Capabilities, Choice, Confidence, Event, KeysCap, Options, VolumeCap};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -573,7 +573,7 @@ impl Model {
     }
 
     /// The `devices` topic.
-    pub fn catalog(&self) -> crate::mqtt::peerlink::Devices {
+    pub fn catalog(&self) -> crate::cec::messages::Devices {
         let mut options = vec![Choice { id: "tv".into(), name: "TV".into() }];
         let board = self.board_phys();
         if board.is_some() {
@@ -589,7 +589,7 @@ impl Model {
                 options.push(c.clone());
             }
         }
-        let bus = crate::mqtt::peerlink::Device {
+        let bus = crate::cec::messages::Device {
             id: BUS.into(),
             name: "HDMI bus".into(),
             kind: BUS.into(),
@@ -601,7 +601,7 @@ impl Model {
             if d.id == "audio" && !self.learned.audio_inputs.is_empty() {
                 caps.audio_input = Some(Options { options: self.learned.audio_inputs.clone() });
             }
-            crate::mqtt::peerlink::Device {
+            crate::cec::messages::Device {
                 id: d.id.clone(),
                 name: d.name().to_string(),
                 kind: d.kind.clone(),
@@ -611,17 +611,17 @@ impl Model {
                 capabilities: caps,
             }
         });
-        crate::mqtt::peerlink::Devices { devices: std::iter::once(bus).chain(devices).collect() }
+        crate::cec::messages::Devices { devices: std::iter::once(bus).chain(devices).collect() }
     }
 
     /// The `state` topic.
-    pub fn state(&self, online: bool) -> crate::mqtt::peerlink::State {
+    pub fn state(&self, online: bool) -> crate::cec::messages::State {
         let devices = self
             .devices
             .values()
             .map(|d| {
                 let l = &d.live;
-                let state = crate::mqtt::peerlink::DeviceState {
+                let state = crate::cec::messages::DeviceState {
                     online: if d.id == BOARD_AUDIO { self.has_board_audio() } else { l.online },
                     power: l.power.clone(),
                     volume: l.volume,
@@ -632,9 +632,9 @@ impl Model {
                 (d.id.clone(), state)
             })
             .collect();
-        crate::mqtt::peerlink::State {
+        crate::cec::messages::State {
             online,
-            bus: crate::mqtt::peerlink::BusState {
+            bus: crate::cec::messages::BusState {
                 physical_address: Some(self.own_phys).filter(|&p| p != PHYS_INVALID).map(phys_to_string),
                 source: self.source.map(|p| self.source_id(p)),
             },

@@ -41,6 +41,10 @@ pub trait ScreenHost: Send + Sync {
     fn take_sound(&self) -> Box<dyn SoundHold>;
     /// The screen player's volume, 0–100.
     fn volume(&self) -> u8;
+    /// How much later a video's sound plays than its picture (negative: earlier).
+    fn lip_sync_ms(&self) -> i32 {
+        0
+    }
     /// Turn the TV on and show the board (`true`), or put the TV back as it was (`false`).
     fn tv(&self, on: bool) -> Task;
     /// The screen changed: tell the page and Home Assistant.
@@ -409,7 +413,11 @@ impl<'a> Run<'a> {
     async fn request(&mut self, request: Request) {
         match request {
             Request::Show(media) => {
-                self.hold = None;
+                // A video after a video keeps the sound until the probe says whether it has
+                // any, so the phone doesn't start again in between.
+                if media.kind == Kind::Photo {
+                    self.hold = None;
+                }
                 self.suspended = false;
                 self.position_ms = 0;
                 self.screen.update(|v| {
@@ -459,14 +467,16 @@ impl<'a> Run<'a> {
     /// Play the current video from `position_ms`, taking the sound first if it has any.
     async fn play(&mut self, position_ms: u64) {
         let Some(media) = self.current.clone() else { return };
-        if screen::takes_sound(media.kind, self.has_audio) && self.hold.is_none() {
+        if !screen::takes_sound(media.kind, self.has_audio) {
+            self.hold = None;
+        } else if self.hold.is_none() {
             let host = self.screen.host.clone();
             self.hold = tokio::task::spawn_blocking(move || host.take_sound()).await.ok();
         }
         self.suspended = false;
         let audio = self.has_audio.then(|| self.output.device.clone());
-        let volume = self.screen.host.volume();
-        self.send(PlayerCommand::Video { uri: media.uri, audio, volume, position_ms });
+        let (volume, lip_sync_ms) = (self.screen.host.volume(), self.screen.host.lip_sync_ms());
+        self.send(PlayerCommand::Video { uri: media.uri, audio, volume, position_ms, lip_sync_ms });
     }
 
     /// Nothing shows: black, the sound goes back, and so does the TV.
@@ -506,7 +516,11 @@ impl<'a> Run<'a> {
                     self.current = Some(photo);
                 }
             }
-            PlayerEvent::Probed { has_audio, has_video: _, duration_ms } => {
+            PlayerEvent::Probed { uri, has_audio, has_video: _, duration_ms } => {
+                // The answer about an earlier video, after another was asked for.
+                if self.probing.as_ref().is_none_or(|m| m.uri != uri) {
+                    return;
+                }
                 let Some(media) = self.probing.take() else { return };
                 self.has_audio = has_audio;
                 self.current = Some(media);
@@ -533,8 +547,14 @@ impl<'a> Run<'a> {
                     v.position_ms = position_ms;
                 });
             }
+            // A video that ended while the next one is probed: the next one goes on.
+            PlayerEvent::Ended if self.current.is_none() && self.probing.is_some() => {}
             PlayerEvent::Ended => self.black(None),
-            PlayerEvent::Error { message } => {
+            PlayerEvent::Error { message, uri } => {
+                let about = |m: &Option<Media>| m.as_ref().is_some_and(|m| m.uri == uri);
+                if !uri.is_empty() && !about(&self.probing) && !about(&self.current) {
+                    return log::info!("video player: {message} (about an earlier photo or video)");
+                }
                 log::warn!("video player: {message}");
                 self.black(Some(message));
             }
@@ -648,8 +668,8 @@ mod tests {
                     };
                     told.lock().unwrap().push(cmd.clone());
                     let reply = match cmd {
-                        PlayerCommand::Probe { .. } => {
-                            Some(PlayerEvent::Probed { has_audio, has_video: true, duration_ms: 60_000 })
+                        PlayerCommand::Probe { uri } => {
+                            Some(PlayerEvent::Probed { uri, has_audio, has_video: true, duration_ms: 60_000 })
                         }
                         PlayerCommand::Photo { .. } => Some(PlayerEvent::Showing),
                         PlayerCommand::Video { position_ms, .. } => {
@@ -725,13 +745,41 @@ mod tests {
                 uri: "http://ha/Video?token=x".into(),
                 audio: Some("hdmi0".into()),
                 volume: 30,
-                position_ms: 0
+                position_ms: 0,
+                lip_sync_ms: 0
             })
         );
         fake.says(PlayerEvent::Ended);
         settle().await;
         assert_eq!(screen.view().state, State::Black);
         assert!(!host.sound_held.load(Ordering::Relaxed), "the music comes back");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_video_keeps_the_sound_and_old_answers_change_nothing() {
+        let (screen, host, fake) = start(true);
+        settle().await;
+        screen.show(media(Kind::Video)).unwrap();
+        settle().await;
+        let second = Media { uri: "http://ha/second.mp4".into(), ..media(Kind::Video) };
+        screen.show(second).unwrap();
+        settle().await;
+        assert_eq!(host.sound_taken.load(Ordering::Relaxed), 1, "the phone doesn't start in between");
+        assert!(host.sound_held.load(Ordering::Relaxed));
+        fake.says(PlayerEvent::Probed {
+            uri: "http://ha/old.mp4".into(),
+            has_audio: false,
+            has_video: true,
+            duration_ms: 1,
+        });
+        fake.says(PlayerEvent::Error { message: "gone".into(), uri: "http://ha/old.mp4".into() });
+        settle().await;
+        assert_eq!(screen.view().state, State::Playing, "answers about another video are ignored");
+        assert!(host.sound_held.load(Ordering::Relaxed));
+        fake.says(PlayerEvent::Error { message: "broken".into(), uri: "http://ha/second.mp4".into() });
+        settle().await;
+        assert_eq!(screen.view().state, State::Black);
+        assert!(!host.sound_held.load(Ordering::Relaxed));
     }
 
     #[tokio::test(start_paused = true)]

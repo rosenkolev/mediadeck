@@ -73,6 +73,9 @@ named after MediaDeck, and one per TV or receiver it finds.
 
 **Unavailable** entities mean MediaDeck is offline for MQTT, or the **MQTT** Module is off:
 see [Home Assistant entities are missing](troubleshooting.md#home-assistant-entities-are-missing).
+The Bluetooth entities (Pairing, Connected phone, the media buttons, Disconnect phone) are also
+unavailable while the **Bluetooth** Module is off, and Screen and Screen off while **Display** is
+off. The `modules` field of the state says which Modules run.
 
 ## Entities
 

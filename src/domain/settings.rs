@@ -9,6 +9,8 @@ pub const DEFAULT_NAME: &str = "MediaDeck";
 const MAX_NAME_CHARS: usize = 60;
 const MAX_OUTPUTS: usize = 8;
 const MAX_OUTPUT_DELAY_MS: u32 = 2000;
+/// Lip sync moves a video's sound by at most this much, either way.
+const MAX_LIP_SYNC_MS: i32 = 1000;
 const MAX_ALSA_DEVICE_LEN: usize = 100;
 const MAX_ALSA_MIXER_LEN: usize = 64;
 const TV_NAME_CHARS: usize = 14;
@@ -162,6 +164,9 @@ pub struct Output {
     /// "audio": sound only. "video": sound, photos and video (one output at most).
     /// "control": neither; only HDMI-CEC uses its port.
     pub use_for: String,
+    /// Videos on this output: their sound plays this much later (negative: earlier), to match
+    /// a TV that shows the picture late.
+    pub lip_sync_ms: i32,
 }
 
 /// The Display Module: photos and video on one HDMI output, through the player process.
@@ -215,8 +220,6 @@ pub struct TvPort {
     pub power_poll: Vec<String>,
     /// After a session's command, changes on that device are side effects for this long.
     pub settle_secs: u64,
-    /// A session whose owner went offline ends (with restore) after this long.
-    pub orphan_timeout_secs: u64,
     /// Remote keys offered as Home Assistant buttons.
     pub key_buttons: Vec<String>,
     /// Quirk overrides by vendor id, e.g. `"0000F0": {"min_gap_ms": 400}`.
@@ -311,6 +314,7 @@ impl Default for Output {
             default_volume: 100,
             mixer: String::new(),
             use_for: "audio".into(),
+            lip_sync_ms: 0,
         }
     }
 }
@@ -341,7 +345,6 @@ impl Default for TvPort {
             power_poll_secs: 30,
             power_poll: vec!["tv".into(), "audio".into()],
             settle_secs: 10,
-            orphan_timeout_secs: 600,
             key_buttons: ["up", "down", "left", "right", "ok", "back", "home"].map(String::from).to_vec(),
             quirks: BTreeMap::new(),
             disabled: Vec::new(),
@@ -451,6 +454,7 @@ impl Output {
         self.volume = self.volume.min(100);
         self.default_volume = self.default_volume.min(100);
         self.delay_ms = self.delay_ms.min(MAX_OUTPUT_DELAY_MS);
+        self.lip_sync_ms = self.lip_sync_ms.clamp(-MAX_LIP_SYNC_MS, MAX_LIP_SYNC_MS);
         self.device = self.device.trim().to_string();
         self.mixer = self.mixer.trim().to_string();
         if !crate::domain::screen::USE_FOR.contains(&self.use_for.as_str()) {

@@ -34,6 +34,10 @@ impl ScreenHost for Host {
         crate::audio::video_sound::volume(&self.app, &self.device())
     }
 
+    fn lip_sync_ms(&self) -> i32 {
+        self.app.cfg().audio.video_output().map_or(0, |o| o.lip_sync_ms)
+    }
+
     fn tv(&self, on: bool) -> Task {
         let controls = self.controls.clone();
         let address =
