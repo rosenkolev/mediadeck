@@ -4,11 +4,8 @@ Status: draft. The mockup was approved on 2026-12-21; the rest is not decided. M
 [MediaDeck mockup](https://claude.ai/artifact/JsPmexvd91KVhMUnXXgvqq) (private). It is the current one;
 [mockup.html](mockup.html) here is an older copy.
 
-The repository started on 2026-12-22 from bluetooth-to-speaker 1.3.3 and bluetooth-to-hdmi-cec 0.4.5,
-without their history; that stays in their repositories.
-
-One app replaces bluetooth-to-speaker and bluetooth-to-hdmi-cec, and adds a picture on HDMI:
-photos and video. It runs on any Linux board or PC; the first test board is a Radxa ROCK 5B+ (RK3588).
+One app for the sound, the screen and the TV: a Bluetooth and DLNA speaker, photos and video on
+HDMI, and TV and receiver control over HDMI-CEC. It runs on any Linux board or PC; the first test board is a Radxa ROCK 5B+ (RK3588).
 
 ## Goals
 
@@ -16,7 +13,7 @@ photos and video. It runs on any Linux board or PC; the first test board is a Ra
 - Play the same sound on several devices (audio groups), or different things on each.
 - Music and photos run together on the same HDMI port. Two sources never fight for sound.
 - The TV turns on when something plays, and goes back to how it was afterwards.
-- The speaker and TV control work as they do today, also on boards without a screen.
+- The speaker and TV control work on boards without a screen too.
 
 **Not in version 1:** Immich (see [Modules and Plugins](#modules-and-plugins)), Chromecast, AirPlay, FCast, Miracast, web pages on the TV (ImmichFrame, Home
 Assistant dashboards), video sound on the jack, and more than one screen.
@@ -65,8 +62,6 @@ music on the speakers run at the same time.
   own. "Default volumes", and playback after 5 minutes of silence, reset all of them.
 - **Phones** see one Bluetooth device, so "Phones play on" picks the player.
 - **Home Assistant:** one DLNA player per player, with its name.
-- **Upgrade:** all outputs that are on go into one group. That is what the speaker does today, and
-  its Home Assistant player stays the same.
 - **Video** is not grouped: the picture shows on the one output set to Video & Audio.
 
 Words for these are in the [glossary](../GLOSSARY.md).
@@ -89,8 +84,8 @@ on the TV: other outputs in its group are silent during a video.
 ### Sharing one HDMI port
 
 - **Sound (version 1):** the core closes the HDMI sound device, then the player opens it. It knows the
-  delay of the device it plays on, so picture and sound stay in sync. The speaker now keeps a
-  device open for 10 s of silence (`LINGER` in its `group.rs`); this handover needs an immediate
+  delay of the device it plays on, so picture and sound stay in sync. A player keeps a
+  device open for 10 s of silence (`LINGER` in `group.rs`); this handover needs an immediate
   close.
 - **Picture:** the player holds the display all the time. HDMI sound travels inside the video signal, so
   while music plays there the resolution must not change and the signal must not stop. "Screen
@@ -139,8 +134,8 @@ until it is needed.
   plain data types (serde), sent over in-process channels, with no closures or references across
   the boundary. They are the same messages a Plugin will send over its pipe, so loading Plugins
   later only adds a transport (see [Plugins](#plugins)).
-- **Ids never change by themselves.** Every Device and Contribution keeps a stable id, as the
-  HDMI-CEC gateway already does for devices: a fingerprint saved the first time it is seen, never
+- **Ids never change by themselves.** Every Device and Contribution keeps a stable id, as each
+  HDMI port does for its devices: a fingerprint saved the first time it is seen, never
   removed by itself, and gone only through "Forget".
 - **A Module registers Contributions** when it starts: Sources, Outputs, Device controls,
   Triggers, Integrations, Effects, Converters, its settings and its page parts. One Module can
@@ -162,8 +157,7 @@ until it is needed.
   port, and a USB card plugged in later becomes an Output without a restart. This replaces the
   start-time scans and the 3 s input-device check.
 - **On by default:** hardware Modules when their hardware is found ("not found" in System
-  otherwise), DLNA and MQTT (it connects once a broker is set). A Plugin is off until the user turns it on. On
-  upgrade, `dlna.enabled` and `mqtt.enabled` carry over.
+  otherwise), DLNA and MQTT (it connects once a broker is set). A Plugin is off until the user turns it on.
 - **Settings:** each Module's settings sit under its own key in the one settings file, Plugins'
   too, so a backup holds everything.
 - **Web page:** the sections stay organized by task. A Module adds parts to set places: a card in
@@ -180,10 +174,10 @@ a home-theater controller and not only a media endpoint. Built after the current
 - **An Activity** is a named target state: "Music", "Watch Android box", "Photo frame". It says
   which Devices are on and on which input, which Source plays on which Player, and who gets the
   volume keys. Switching changes only what differs, so nothing goes off and on again. Rules start
-  Activities ("a phone starts playing → Music"). "Turn the receiver on when music plays" becomes
-  the built-in Music Activity.
-- **An Activity is a Session underneath.** It uses the HDMI-CEC gateway's rules for "change, then
-  restore" (its design, section 3.7, now in `cec/session.rs`). It saves only what it touches and
+  Activities ("a phone starts playing → Music"). "Turn the receiver on when music plays" is the
+  built-in Music Activity, started by a Rule.
+- **An Activity is a Session underneath.** It uses the HDMI port's rules for "change, then
+  restore" (`cec/session.rs`). It saves only what it touches and
   allows a settle window. A field someone else changes is taken over and not restored. Values are
   read again before restoring, restored in reverse order, and the TV is never woken while
   restoring. Two Sessions can share a field, and Sessions survive a restart. Ending an Activity
@@ -193,14 +187,14 @@ a home-theater controller and not only a media endpoint. Built after the current
   (CEC, IP, ADB) or **assumed** (IR, RF: MediaDeck remembers what it last sent). A Device has warm-up
   delays, and the page offers "fix state" when an assumed state is wrong. Linking two Modules' views
   of the same Device ("same as…") comes with the second Module that controls Devices.
-- **One command interface for every Device control,** taken from the gateway's command envelope
-  (section 3.6). Targets run in order, and fields inside a target in a fixed order (power, source,
+- **One command interface for every Device control,** taken from the HDMI port's command envelope
+  (`cec/messages.rs`). Targets run in order, and fields inside a target in a fixed order (power, source,
   input, volume, keys). Each field gets its own result: `ok` when the Device took it, `confirmed`
   when the new value was read back (never for IR). Only fields that are safe to repeat are sent
   again, never toggles or keys. Later fields wait for power to settle, each Device has its own
   queue, and the error words are the same everywhere. Capabilities are added as they are seen and
   removed only when the Device says it lacks them.
-- **Quirks per Device control Module,** as the gateway's vendor table: overridable in the
+- **Quirks per Device control Module,** as the HDMI port's vendor table: overridable in the
   settings, shown on the page, and named in the log when one changes what happens. Warm-up delays
   and the gap between commands come from them.
 - **Every state change and Trigger carries its origin** (who did it), so a Session can tell its
@@ -230,12 +224,12 @@ from another program. It never changes something that affects the whole host unl
 turned that option on. It holds shared devices only while using them, and leaves them usable after
 a stop or a crash.
 
-- **Bluetooth.** "Restart the adapter before pairing (helps some Realtek adapters)" becomes a
-  setting, off by default. The pairing agent gets an **auto** value, the default: be the default
+- **Bluetooth.** "Restart the adapter before pairing (helps some Realtek adapters)" is a
+  setting, off by default. The pairing agent has an **auto** value, the default: be the default
   agent only while the pairing window is open, or when no other program has one. BlueZ makes the
   first agent registered the default one, keeps the one that had the role behind the one that
   takes it, and gives it back when that one steps down. The PulseAudio hint offers a second
-  adapter for MediaDeck, or turning the module off, instead of "remove the module". When another program scans
+  adapter for MediaDeck, or turning the module off. When another program scans
   for BLE devices on the same adapter, System hints that sound may stutter and suggests a second
   adapter (a USB dongle) for MediaDeck or for Home Assistant.
 - **HDMI-CEC.** When a port's logical addresses are already set by another program (another OSD
@@ -378,11 +372,10 @@ One crate in layers (`domain`, `application`, `infrastructure`, adapters); `src/
   set by Home Assistant. Every piece of hardware now has a fake except GStreamer, which comes
   with video.
 - **Audio groups, without the page yet.** The rules are in `domain/players.rs`. Each player has its own
-  sound owner, status and open outputs (`audio/players.rs`), and its own DLNA renderer. The main volume
-  of older settings files becomes a group of the outputs that were on. Phones, the TV link and the old
-  page's volume use the player that phones play on. MQTT has a volume per group. The web API has
+  sound owner, status and open outputs (`audio/players.rs`), and its own DLNA renderer. Phones, the TV
+  link and the page's main volume use the player that phones play on. MQTT has a volume per group. The web API has
   `/api/groups`, `/api/players/{id}/volume` and `/api/phones/player`.
-- **The new page** (`web/index.html`) from the mockup replaces both old pages; `/tv` leads to it.
+- **The page** (`web/index.html`), from the mockup; `/tv` leads to it.
   Each output has "Use for" (Audio, Video & Audio, Control only). Home shows what the screen shows,
   with Pause, Resume and Stop. A TV or receiver can be disabled: it leaves Home, Activities and Home
   Assistant until it is enabled again, and this is saved. Home shows the TV and receiver of a player's HDMI port once an output has
@@ -545,15 +538,14 @@ changes.
 
 ### 1. One app, with audio groups
 
-- New `mediadeck` repository: one Cargo workspace with both apps and their git history.
-- Merge the duplicates: `config`, `mqtt`, `bluez`, `web`, `privilege`, `net`. One pairing agent.
-- Replace the speaker's `Source` with the core state machine. Write its rule tests first.
+- One process for the sound and the TV control: one settings file, one MQTT connection, one
+  pairing agent.
+- The core state machine decides who has the sound. Its rule tests come first.
 - Groups: several `OutputGroup`s at once, the group dialog and levels, "Phones play on".
-- Read both old config files at first start. Keep the Home Assistant entity ids.
 - One web page, from the approved mockup, with the screen parts hidden.
 
-**Done when:** a host with both old apps moves to the new one, and its phones, settings and
-automations still work. All existing tests pass.
+**Done when:** phones, outputs, groups, the TV and Home Assistant work from one container. All
+tests pass.
 
 ### 2. Photos and video
 
@@ -574,10 +566,9 @@ row of the rules table works on the board, and killing the player does not stop 
 
 **Done when:** a 4K H.265 video plays without visible stutter wherever the kernel has a decoder for it.
 
-### 4. Release and move users
+### 4. Release
 
-- App store entry and Home Assistant app. The old apps get a "moved to" note and security fixes
-  only, then are retired.
+- App store entry and Home Assistant app.
 
 ### Later
 
@@ -594,11 +585,9 @@ reporting, so a video playing on the phone matches the speaker.
 | A board's kernel has no video decoder driver | Software decoding; the System page says so |
 | GStreamer makes the image about 100 MB bigger | One image for everyone; nothing to choose or install |
 | A desktop already uses the display | Detect it, explain it on the web page, leave the screen part off |
-| The merge breaks existing installs | Groups are the only new feature of phase 1, and one group is the default; the old apps stay installable |
-| The container has more rights than each old app | Drop root at start; parts that are off open no devices |
+| The container has many rights | Drop root at start; parts that are off open no devices |
 
 ## Open questions
 
 1. Which OS and kernel does the ROCK 5B+ run? Answered: Armbian bookworm with the vendor kernel
    6.1, so video is software-decoded until it runs a mainline kernel (7.0 or later).
-2. Do the old apps have other users? If not, phase 1 can skip the config import.

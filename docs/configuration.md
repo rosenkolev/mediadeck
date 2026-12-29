@@ -134,7 +134,7 @@ on every start.
 | `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD` | MQTT login |
 | `MQTT_ENABLED` | `false` turns MQTT off; the page can't turn it on then |
 | `ADVERTISE_IP` | Address announced to DLNA controllers, when the automatic choice is wrong |
-| `GATEWAY_ID` | Fixed id of the first HDMI port, to keep its Home Assistant entities after a reinstall with an empty data folder |
+| `HDMI_PORT_ID` | Fixed id of the first HDMI port, to keep its Home Assistant entities after a reinstall with an empty data folder |
 | `INPUT_GID` | The host's `input` group id, so phone keys work for phones that connect after start |
 | `DATA_DIR` | Data folder (default `/data`) |
 | `PUID`, `PGID` | User and group MediaDeck runs as (default: the data folder's owner, else 1000) |
@@ -147,7 +147,7 @@ on every start.
 | --- | --- |
 | `settings.json` | All settings, readable only by its owner (it holds the MQTT password) |
 | `audio/uid` | The board's id, which the sound's Home Assistant entities and MQTT topics are named by |
-| `audio/links.json` | Which HDMI port each output plays on, and what to turn on with it |
+| `audio/links.json` | Per HDMI port: whether the TV's remote and volume keys control the music |
 | `audio/last_device` | The phone that played last, to connect again at start |
 | `audio/hdmi.json` | Learned EDIDs for [Keep HDMI on](troubleshooting.md#keep-hdmi-on) |
 | `cec/<port>/uid` | The port's id, which its Home Assistant entities are named by |

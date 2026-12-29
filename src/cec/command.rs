@@ -1,4 +1,4 @@
-//! Commands: targets to CEC messages, confirmation, replies (design 3.6 and 7.5).
+//! Commands: targets to CEC messages, confirmation, replies.
 
 use crate::cec::bus::{self, CecError};
 use crate::cec::catalog::{BOARD_AUDIO, BUS};
@@ -121,7 +121,7 @@ pub async fn apply_target(
 
 type FieldError = (&'static str, String);
 
-/// Fields that may be sent again without changing the result (design 3.6): not toggles,
+/// Fields that may be sent again without changing the result: not toggles,
 /// steps or keys.
 fn safe_to_repeat(field: &str, value: &Value) -> bool {
     match field {
@@ -353,8 +353,7 @@ async fn set_source(app: &HdmiPort, id: &str, phys: u16) -> Result<(), CecError>
 }
 
 /// System Audio Mode Request with the board's address (the current source only when the
-/// board has none), so the receiver turns on and plays the board without waking the TV
-/// (design 8.5).
+/// board has none), so the receiver turns on and plays the board without waking the TV.
 async fn system_audio(app: &HdmiPort, la: u8, on: bool) -> Result<(), CecError> {
     let data = if on {
         let phys = {
@@ -470,7 +469,7 @@ fn board_volume(app: &Arc<HdmiPort>, value: &Value) -> Result<Value, FieldError>
 type Resend = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
 
 /// Ask every second until `check` is true or the time is up. When the value has not
-/// arrived after 2 s, `resend` sends the command once more (design 3.6).
+/// arrived after 2 s, `resend` sends the command once more.
 fn poll_until<F>(timeout: Duration, mut check: F, resend: Option<Resend>) -> Confirm
 where
     F: FnMut() -> BoxFuture<'static, bool> + Send + 'static,
@@ -602,7 +601,7 @@ fn confirm_volume(app: Arc<HdmiPort>, la: u8, level: Option<u8>, timeout: Durati
 
 // ---------------------------------------------------------------- reading
 
-/// Read the current value of a restorable field from the device (sessions, design 3.7).
+/// Read the current value of a restorable field from the device (sessions).
 pub async fn read_value(app: &HdmiPort, device: &str, field: &str) -> Option<Value> {
     let la = if device == BUS || device == BOARD_AUDIO { None } else { la_of(app, device).ok() };
     match (field, la) {

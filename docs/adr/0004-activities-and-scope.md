@@ -3,9 +3,9 @@
 MediaDeck controls the home theater through **Activities**: named target states of the whole
 setup ("Music", "Watch Android box"), worked out from the **Devices**, their commands and the
 **Connections** between them. Switching changes only what differs. Each Activity is a **Session**
-underneath, with the HDMI-CEC gateway's "change, then restore" rules: ending it puts back what it
+underneath, with the HDMI port's "change, then restore" rules: ending it puts back what it
 changed, except what someone else has taken over since, and the TV is never woken to restore it.
-"All off" is an Activity of its own. Every Device control takes the gateway's command interface:
+"All off" is an Activity of its own. Every Device control takes the HDMI port's command interface:
 results per field with `ok` and `confirmed`, repeats only when safe, and power settle. **Rules**
 react to **Triggers** and start Activities. They do not replace them.
 

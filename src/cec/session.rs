@@ -1,4 +1,4 @@
-//! Sessions: change now, put back later (design 3.7).
+//! Sessions: change now, put back later.
 
 use crate::cec::catalog::BUS;
 use crate::cec::command::{apply_target, read_value, run_targets};
@@ -32,7 +32,7 @@ pub struct Session {
     pub held: Vec<Held>,
     /// TV power when the session started: the source is restored only when it was on.
     pub tv_was_on: Option<bool>,
-    /// Unix time of a pending delayed restore; kept across restarts (rule 9).
+    /// Unix time of a pending delayed restore; kept across restarts.
     #[serde(default)]
     pub restore_due: Option<u64>,
     #[serde(skip)]
@@ -77,7 +77,7 @@ impl Sessions {
         self.list.iter_mut().find(|s| s.owner == owner && s.name == name)
     }
 
-    /// First saved value of a field held by any session (design 3.7 rule 7).
+    /// First saved value of a field held by any session.
     fn first_saved(&self, device: &str, field: &str) -> Option<Option<Value>> {
         self.list.iter().flat_map(|s| &s.held).find(|h| h.device == device && h.field == field).map(|h| h.saved.clone())
     }
@@ -102,7 +102,7 @@ fn unknown_session(cmd: &Command) -> Reply {
 
 /// `session.start`, and `apply` with a session name.
 pub async fn start(app: &Arc<HdmiPort>, cmd: &Command) -> Reply {
-    let Some(name) = cmd.session.clone().filter(|n| crate::mqtt::peerlink::valid_node(n)) else {
+    let Some(name) = cmd.session.clone().filter(|n| crate::mqtt::commands::valid_node(n)) else {
         let result = FieldResult::error(BUS, "session", "invalid", "session must be [a-z0-9_-]{1,64}");
         return Reply::new(&cmd.id, cmd.session.clone(), vec![result]);
     };
@@ -249,7 +249,7 @@ async fn restore_when_due(app: Arc<HdmiPort>, owner: String, name: String, due: 
     }
 }
 
-/// Why a held field is not put back, or `None` to restore it (design 3.7 rules 3 to 7).
+/// Why a held field is not put back, or `None` to restore it.
 fn skip_reason(
     h: &Held,
     shared: bool,
@@ -376,8 +376,8 @@ fn session_event(
     }
 }
 
-/// Watches bus events for takeovers (design 3.7 rules 2 and 3) and owners that went away
-/// (rule 8). Delayed restores saved before a restart are scheduled again.
+/// Watches bus events for takeovers. Delayed restores saved before a restart are scheduled
+/// again.
 pub async fn run(app: Arc<HdmiPort>) {
     let pending: Vec<(String, String, u64)> = app
         .sessions

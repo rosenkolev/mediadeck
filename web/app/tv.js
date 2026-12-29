@@ -116,9 +116,9 @@ define("cec-settings", class extends Live {
       <card-section heading="HDMI-CEC">
         <form-switch
           ?hidden=${!node || !store.draft("l:" + node)}
-          f=${`l:${node}|auto`}
-          label="Turn on and switch to this board"
-          hint="When a phone connects or something plays. Goes back as it was when the phone disconnects, or after 30 minutes of silence."
+          f=${`l:${node}|tv_keys`}
+          label="TV keys control the music"
+          hint="Play, pause, next and previous on the TV remote work the phone; the TV's volume keys change this board's volume. To turn the TV or receiver on when music plays, add a Rule under Activities."
         ></form-switch>
         <form-switch
           f=${f("report_events")}

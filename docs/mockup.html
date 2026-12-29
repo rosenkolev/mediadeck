@@ -242,7 +242,7 @@ function setGroups(groups) { const before = phoneDevice(); live("groups", groups
 
 function settings() {
   const k = screen(d);
-  return card("Settings", form(field("gateway", "Gateway name", "text", "In the TV's input list (first 14 characters), Home Assistant and other apps."),
+  return card("Settings", form(field("gateway", "Name on the TV", "text", "In the TV's input list (first 14 characters), Home Assistant and other apps."),
       `<label>Bluetooth name</label><div><div class="row"><b>${esc(v.bt)}</b><button type="button">Change</button></div><small>The adapter's name: phones see it.</small></div>`)
     + sub("Audio", form(pick("quality", "Quality", ["Wi-Fi friendly (bitpool 35)", "Balanced (45)", "Max quality (53)"]), num("latency", "Buffer (ms)", 40, 1000), num("maxVol", "Max volume", 1, 100), num("pairSecs", "Pairing window (s)", 10, 600))
       + toggle("multipoint", "Two phones connected at once (the one that plays last wins). Off: a newly connected phone replaces the old one.") + toggle("reconnect", "Reconnect last phone at start") + toggle("resume", "Resume phone after Home Assistant playback") + toggle("dlna", "DLNA renderer (Home Assistant / Music Assistant playback)"))
@@ -250,7 +250,7 @@ function settings() {
     + (cecPorts(d).length ? sub("HDMI-CEC", form(pick("tvType", "Shows up on the TV as", ["Player", "Recorder", "Tuner"], "Change only if the TV hides the board or its menu."))) : "") + save("save2"));
 }
 
-const connections = () => card("Connections", item("MQTT broker", "host.docker.internal:1883", "connected") + item("bluetooth-to-speaker", '"Kitchen" · version 1.3.3', "online"));
+const connections = () => card("Connections", item("MQTT broker", "host.docker.internal:1883", "connected"));
 const diagnostics = () => `<details class="card" data-open="diag" ${s.open.diag ? "open" : ""}><summary>Diagnostics</summary><dl>${cecPorts().map((k) => `<dt>HDMI ${HDMI[k]}</dt><dd>/dev/cec${HDMI[k] - 1}, address 1.0.0.0</dd>`).join("")}${screen() ? "<dt>Screen</dt><dd>HDMI-A-1, 3840x2160 at 60 Hz, software video decoder</dd>" : ""}<dt>Bluetooth adapter</dt><dd>hci0</dd><dt>Sound</dt><dd>0 decode errors, 0 underruns</dd><dt>Page password</dt><dd>Not set: anyone on your network can open this page. Set WEB_PASSWORD when installing to require one.</dd><dt>Open sessions</dt><dd>None</dd></dl><h3>Events</h3><div id="log">18:42:10 HDMI 1 tv power on<br>18:42:12 HDMI 1 source: this board<br>18:43:05 HDMI 1 key: volume up</div></details>`;
 
 // --- actions. On one player the latest one gets the sound; players do not affect each other.

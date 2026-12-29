@@ -25,7 +25,7 @@ pub enum CecError {
 }
 
 impl CecError {
-    /// Error code in replies (design 3.6).
+    /// Error code in replies.
     pub fn code(&self) -> &'static str {
         match self {
             CecError::Offline => "offline",
@@ -306,7 +306,7 @@ fn open(app: &Arc<HdmiPort>, device: &str) -> std::io::Result<Arc<dyn CecDevice>
     } else if port.audio_system {
         log::warn!("the adapter can claim only one logical address: no virtual audio system");
     }
-    // Silent start (design 7.1): only claim addresses; never announce a source.
+    // Silent start: only claim addresses; never announce a source.
     adapter.claim(&cfg.tv_name(), &types)?;
     if port.monitor_all {
         if caps.capabilities & sys::CAP_MONITOR_ALL == 0 {
@@ -496,7 +496,7 @@ fn update_addresses(app: &Arc<HdmiPort>, adapter: &dyn CecDevice) {
         let mut model = app.model.lock().unwrap();
         let was_valid = model.own_phys != PHYS_INVALID;
         let had_las = !model.own_las.is_empty();
-        // The adapter reports back an address the gateway set itself: still a substitute.
+        // The adapter reports back an address the port set itself: still a substitute.
         let own_echo = model.phys_substituted && phys == model.own_phys;
         if phys != PHYS_INVALID && !own_echo {
             model.own_phys = phys;
@@ -626,7 +626,7 @@ async fn rescan(app: Arc<HdmiPort>) {
 }
 
 /// Ask the power of `cec.power_poll` devices, and a receiver's volume and mute. A device that
-/// does not answer is asked for its power only every fifth round until it answers (design 7.2).
+/// does not answer is asked for its power only every fifth round until it answers.
 async fn poll_power(app: Arc<HdmiPort>) {
     let mut round = 0u64;
     loop {
@@ -691,7 +691,7 @@ async fn probe_cap(app: &HdmiPort, id: &str, la: u8, ask: &[u8], reply: u8, cap:
     match request(app, la, ask, reply).await {
         Ok(_) => app.model.lock().unwrap().confirm_cap(id, cap),
         Err(CecError::FeatureAbort(ABORT_UNRECOGNIZED)) => app.model.lock().unwrap().remove_cap(id, cap),
-        Err(_) => {} // asleep or busy: keep what we have (design 7.3)
+        Err(_) => {} // asleep or busy: keep what we have
     }
 }
 
@@ -713,7 +713,7 @@ fn has_set_audio_volume_level(params: &[u8]) -> bool {
     rc_profile.and_then(|i| params.get(2 + i + 1)).is_some_and(|features| features & 0x01 != 0)
 }
 
-/// Second handle in monitor mode: messages between other devices (design 8.1).
+/// Second handle in monitor mode: messages between other devices.
 async fn monitor(app: Arc<HdmiPort>, device: String) {
     // Started again with the adapter after this ends.
     let _restart = OnDrop(|| app.bus.monitor_started.store(false, Ordering::Relaxed));

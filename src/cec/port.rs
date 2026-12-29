@@ -67,7 +67,7 @@ impl HdmiPort {
         settings: Arc<SettingsService>,
         devices: Arc<dyn crate::cec::device::CecDevices>,
     ) -> Arc<HdmiPort> {
-        let fixed_id = std::env::var("GATEWAY_ID").ok().filter(|s| s.chars().count() >= 8 && hdmi == 0);
+        let fixed_id = std::env::var("HDMI_PORT_ID").ok().filter(|s| s.chars().count() >= 8 && hdmi == 0);
         let uid = fixed_id.unwrap_or_else(|| load_uid(&data_dir));
         let short: String = uid.chars().take(8).collect();
         let node: String = format!("mediadeck_tv_{short}")
@@ -202,7 +202,7 @@ impl HdmiPort {
         &self.key
     }
 
-    /// The port's id on the peer channel and in Home Assistant.
+    /// The port's id in MQTT topics and in Home Assistant.
     pub fn node(&self) -> &str {
         &self.node
     }
@@ -230,7 +230,7 @@ impl HdmiPort {
         self.bus.is_up()
     }
 
-    /// The devices and their state, as the peer channel and the web page show them.
+    /// The devices and their state, as MQTT and the web page show them.
     pub fn state(&self) -> crate::cec::messages::State {
         self.model.lock().unwrap().state(self.bus.is_up())
     }
@@ -402,14 +402,11 @@ impl HdmiPort {
             .unwrap_or_default();
         crate::cec::messages::Info {
             app: "mediadeck-tv".into(),
-            role: crate::cec::messages::Role::Gateway,
             node: self.node.clone(),
             base: self.base.clone(),
             name: self.name(),
             version: crate::VERSION.into(),
-            peer_api: crate::cec::messages::PEER_API,
             url,
-            host: String::new(),
         }
     }
 
@@ -490,7 +487,7 @@ fn load_uid(data_dir: &std::path::Path) -> String {
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| format!("00000000-0000-4000-8000-{:012x}", now()));
     if let Err(e) = std::fs::write(&path, &uid) {
-        log::warn!("cannot save {}: {e}; ids change on every start (set GATEWAY_ID)", path.display());
+        log::warn!("cannot save {}: {e}; ids change on every start (set HDMI_PORT_ID)", path.display());
     }
     uid
 }

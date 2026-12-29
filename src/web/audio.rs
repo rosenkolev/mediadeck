@@ -316,23 +316,14 @@ async fn put_config(State(app): State<Arc<App>>, Json(page): Json<AudioPage>) ->
     Json(serde_json::json!({ "ok": true, "restart_needed": restart_needed })).into_response()
 }
 
-/// Linked gateways and the rules for them.
+/// The HDMI ports, and what their TV keys do.
 async fn links(State(app): State<Arc<App>>) -> Json<serde_json::Value> {
-    let gateways = crate::audio::tv_link::gateways(&app);
-    let gateways: Vec<serde_json::Value> = gateways
-        .iter()
-        .map(|g| {
-            let mut v = serde_json::to_value(g).unwrap_or_default();
-            v["plays_on"] = crate::audio::tv_link::plays_on(&app, g).into();
-            v
-        })
-        .collect();
-    let links = app.links();
-    Json(serde_json::json!({ "links": links, "gateways": gateways }))
+    let ports = crate::audio::tv_link::ports(&app);
+    Json(serde_json::json!({ "links": app.links(), "ports": ports }))
 }
 
 async fn put_links(State(app): State<Arc<App>>, Json(links): Json<Vec<crate::audio::tv_link::Link>>) -> StatusCode {
-    if links.iter().any(|l| !crate::mqtt::peerlink::valid_node(&l.gateway)) {
+    if links.iter().any(|l| !crate::mqtt::commands::valid_node(&l.port)) {
         return StatusCode::BAD_REQUEST;
     }
     let writer = app.clone();

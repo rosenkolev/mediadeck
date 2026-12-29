@@ -1,4 +1,4 @@
-//! Vendor quirks (design section 10). Vendor ids are from Give Device Vendor ID.
+//! Vendor quirks. Vendor ids are from Give Device Vendor ID.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ pub struct Quirk {
     pub power_debounce: u8,
     /// Standby also sends the "Power Off Function" key.
     pub standby_extra_key: bool,
-    /// After a standby the gateway sent, send it once more if the device wakes within this time.
+    /// After a standby the port sent, send it once more if the device wakes within this time.
     pub rewake_guard_secs: u64,
     /// After the TV turns on, ask the audio system for system audio again.
     pub resend_system_audio_after_tv_on: bool,

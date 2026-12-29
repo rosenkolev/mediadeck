@@ -13,8 +13,6 @@ use crate::domain::settings::Audio;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// The group made when an older version upgrades: it keeps the ids Home Assistant knows.
-pub const MAIN_GROUP: &str = "main";
 const MIN_GROUP_OUTPUTS: usize = 2;
 const MAX_GROUP_NAME_CHARS: usize = 40;
 const NEW_GROUP_PREFIX: &str = "g";
@@ -203,37 +201,9 @@ pub fn sanitize_groups(audio: &mut Audio) {
     }
 }
 
-/// From a version without groups: one main volume over all outputs. With two or more outputs
-/// on, they become one group with that volume, as they played before.
-pub fn upgrade(audio: &mut Audio, main_volume: u8, name: &str) {
-    if !audio.groups.is_empty() {
-        return;
-    }
-    let on: Vec<String> = audio.outputs.iter().filter(|o| o.enabled).map(|o| o.device.clone()).collect();
-    if on.len() >= MIN_GROUP_OUTPUTS {
-        let group = Group {
-            id: MAIN_GROUP.into(),
-            name: name.into(),
-            volume: main_volume,
-            default_volume: main_volume,
-            outputs: on,
-        };
-        audio.groups.push(group);
-        audio.phones_play_on = MAIN_GROUP.into();
-        return;
-    }
-    for o in audio.outputs.iter_mut().filter(|o| o.enabled) {
-        o.volume = scaled(o.volume, main_volume);
-    }
-}
-
 /// Group ids go into URLs and MQTT topics.
 fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-fn scaled(volume: u8, main: u8) -> u8 {
-    (u16::from(volume) * u16::from(main) / 100) as u8
 }
 
 fn check_group(audio: &Audio, group: &Group) -> Result<(), GroupError> {
@@ -401,24 +371,5 @@ mod tests {
         sanitize_groups(&mut a);
         assert_eq!(a.groups, [group("g1", &["hw:0", "hw:1"])]);
         assert_eq!(a.phones_play_on, "hw_2");
-    }
-
-    #[test]
-    fn an_upgrade_groups_the_outputs_that_were_on() {
-        let mut a = audio(&["hw:0", "hw:1", "hw:2"]);
-        a.outputs[2].enabled = false;
-        upgrade(&mut a, 35, "Living room");
-        assert_eq!(a.groups[0].id, MAIN_GROUP);
-        assert_eq!((a.groups[0].volume, a.groups[0].outputs.len()), (35, 2));
-        assert_eq!(a.phones_play_on, MAIN_GROUP);
-    }
-
-    #[test]
-    fn an_upgrade_with_one_output_scales_its_volume() {
-        let mut a = audio(&["hw:0"]);
-        a.outputs[0].volume = 80;
-        upgrade(&mut a, 50, "x");
-        assert!(a.groups.is_empty());
-        assert_eq!(a.outputs[0].volume, 40);
     }
 }

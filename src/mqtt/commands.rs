@@ -1,17 +1,10 @@
-//! The HDMI-CEC messages on MQTT: other programs send commands (`cec::messages`) on a port's
+//! The HDMI-CEC commands on MQTT: other programs send commands (`cec::messages`) on a port's
 //! `cmd` topic and get replies on `reply/<from>` ([ADR 0002](../../docs/adr/0002-tv-control-on-this-board-only.md)).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Older versions kept a retained `info` of every port at `peerlink/<node>`; it is now cleared.
-pub const DISCOVERY_ROOT: &str = "peerlink";
-
-pub fn discovery_topic(node: &str) -> String {
-    format!("{DISCOVERY_ROOT}/{node}")
-}
-
-/// Topic a gateway replies on for the sender `from`.
+/// Topic an HDMI port replies on for the sender `from`.
 pub fn reply_topic(base: &str, from: &str) -> String {
     format!("{base}/reply/{from}")
 }

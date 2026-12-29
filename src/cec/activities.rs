@@ -1,5 +1,5 @@
 //! The HDMI ports as Device controls for the Activities: their Devices, and Sessions through the
-//! gateway's own command interface (design 3.6 and 3.7).
+//! port's own command interface.
 
 use crate::application::activities::{DeviceControls, Done};
 use crate::cec::catalog::{BOARD_AUDIO, BUS};

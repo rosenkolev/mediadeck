@@ -246,30 +246,6 @@ fn discovery_shape(app: &App) -> (u64, String) {
     (app.outputs_generation(), app.cfg().name.clone())
 }
 
-/// Entities of earlier versions: settings and phone controls live in the web UI only now.
-/// An empty config removes them from Home Assistant.
-const REMOVED: [(&str, &str); 19] = [
-    ("button", "pair"),
-    ("binary_sensor", "pairing"),
-    ("button", "pair_cancel"),
-    ("sensor", "problem_text"),
-    ("button", "restore_volumes"),
-    ("button", "checks"),
-    ("select", "phone_select"),
-    ("button", "phone_connect"),
-    ("button", "phone_play"),
-    ("button", "phone_forget"),
-    ("text", "setting_name"),
-    ("switch", "setting_multipoint"),
-    ("switch", "setting_reconnect_on_start"),
-    ("switch", "setting_resume_bluetooth"),
-    ("switch", "setting_restore_default_volumes"),
-    ("switch", "setting_keep_hdmi_on"),
-    ("number", "setting_max_volume"),
-    ("number", "setting_pairing_window_secs"),
-    ("number", "setting_latency_ms"),
-];
-
 /// `announced`: the groups announced last time, so the entities of removed ones are removed.
 async fn publish_discovery(
     app: &App,
@@ -386,11 +362,6 @@ async fn publish_discovery(
     e["payload_press"] = json!("stop");
     e["icon"] = json!("mdi:television-stop");
     entities.push(("button", "screen_off", of(ModuleId::Display, e)));
-
-    for (component, id) in REMOVED {
-        let topic = format!("{prefix}/{component}/{node}/{id}/config");
-        client.publish(topic, QoS::AtLeastOnce, true, "").await;
-    }
 
     // One switch per output: play here on/off.
     let mut switches = Vec::new();

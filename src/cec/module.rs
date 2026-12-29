@@ -7,7 +7,7 @@ use crate::domain::settings::Settings;
 use std::sync::Arc;
 
 pub struct HdmiCec {
-    /// One gateway per HDMI port found at start.
+    /// Every HDMI port found at start.
     pub ports: Vec<Arc<HdmiPort>>,
 }
 

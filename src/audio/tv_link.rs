@@ -1,9 +1,8 @@
-//! The link between the sound and the TV: the sound owns its rules ("when playback starts,
-//! turn the receiver on"); each HDMI port says what its devices can do and runs commands.
-//! TV remote keys and TV volume keys from a port control playback and the volume. Each port
-//! belongs to a player (`players::port_player`): its rules follow that player's playback, and
-//! its keys and volume act on that player. All in this program: the ports are reached through
-//! `TvPorts`.
+//! The link between the sound and the TV: TV remote keys and TV volume keys from an HDMI port
+//! control playback and the volume, and playback, phones and keys become Triggers for the
+//! Rules, which start and end Activities (ADR 0004). Each port belongs to a player
+//! (`players::port_player`): its keys and volume act on that player. All in this program: the
+//! ports are reached through `TvPorts`.
 
 use crate::application::bluetooth::Command as PhoneCommand;
 use crate::audio::app::{App, Source};
@@ -16,17 +15,12 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-/// What the TV link keeps: the HDMI ports, their links and rules, and what it remembers
-/// between events.
+/// What the TV link keeps: the HDMI ports, their links, and what it remembers between events.
 pub struct TvLink {
     /// The HDMI ports with TV control, once they are found.
     tv: std::sync::OnceLock<Arc<dyn TvPorts>>,
     links: Mutex<Vec<Link>>,
-    /// Playback changes by player: a delayed command fires only if its player's playback did
-    /// not change meanwhile.
-    playback_changes: Mutex<BTreeMap<String, u64>>,
     /// Volume by player before the TV mute key, restored by the next press.
     volume_before_mute: Mutex<BTreeMap<String, u8>>,
     /// Last failed command by port, for the web page.
@@ -38,14 +32,10 @@ pub struct TvLink {
 const VOLUME_STEP: u8 = 5;
 const MAX_VOLUME: u8 = 100;
 
-fn playback_changes(app: &App, player: &str) -> u64 {
-    app.link.playback_changes.lock().unwrap().get(player).copied().unwrap_or_default()
-}
-
 /// A running port now, and the player it belongs to: the one with an output on that HDMI
 /// port, else the one phones play on.
 struct PortNow {
-    gateway: Gateway,
+    port: Port,
     player: Option<String>,
 }
 
@@ -53,10 +43,10 @@ struct PortNow {
 fn ports_now(app: &App) -> BTreeMap<String, PortNow> {
     let cfg = app.cfg();
     let addresses = crate::audio::hdmi::learned_addresses(app);
-    let ports = gateways(app).into_iter().map(|gateway| {
-        let address = gateway.state.as_ref().and_then(|s| s.bus.physical_address.as_deref());
+    let ports = ports(app).into_iter().map(|port| {
+        let address = port.state.as_ref().and_then(|s| s.bus.physical_address.as_deref());
         let player = players::port_player(&cfg.audio, &addresses, address).map(|p| p.id);
-        (gateway.info.node.clone(), PortNow { gateway, player })
+        (port.info.node.clone(), PortNow { port, player })
     });
     ports.collect()
 }
@@ -65,27 +55,19 @@ fn port_player(app: &App, node: &str) -> Option<String> {
     ports_now(app).remove(node)?.player
 }
 
-/// One linked gateway and what the speaker does with it.
+/// What an HDMI port's TV keys do with the sound.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Link {
-    /// Gateway node, e.g. `mediadeck_tv_ab12cd34`.
-    pub gateway: String,
-    #[serde(deserialize_with = "lenient")]
-    pub rules: Vec<Rule>,
+    /// The port's node, e.g. `mediadeck_tv_ab12cd34`.
+    pub port: String,
     /// TV remote keys that control playback.
     pub remote_keys: Option<RemoteKeys>,
-    /// Device whose volume keys change the speaker volume (the gateway's virtual audio system).
+    /// Device whose volume keys change the speaker volume (the port's virtual audio system).
     pub volume_keys: Option<String>,
-    /// Turn on and switch to this board when a phone connects or plays; put everything back
-    /// when it disconnects (or after 30 minutes of silence). The rules come from what the
-    /// gateway's port has (`auto_rules`).
+    /// The TV's remote keys control playback and its volume keys the volume.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub auto: bool,
-    /// Receiver input (1-8) the speaker's analog or optical cable is on; HDMI-CEC cannot
-    /// find it. Only when no output plays on the gateway's HDMI port.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_input: Option<u8>,
+    pub tv_keys: bool,
 }
 
 const LINKS_FILE: &str = "links.json";
@@ -96,7 +78,6 @@ impl TvLink {
         TvLink {
             tv: std::sync::OnceLock::new(),
             links: Mutex::new(load_links(data_dir)),
-            playback_changes: Mutex::default(),
             volume_before_mute: Mutex::default(),
             last_errors: Mutex::default(),
             triggers: std::sync::OnceLock::new(),
@@ -132,88 +113,20 @@ pub fn links(app: &App) -> Vec<Link> {
     app.link.links.lock().unwrap().clone()
 }
 
-/// The session the automatic rules open and close.
-const AUTO_SESSION: &str = "speaker-main";
-/// Silence that ends the automatic session while a phone stays connected.
-const AUTO_IDLE_SECS: u64 = 30 * 60;
-
-/// An enabled output of this speaker plays on the gateway's HDMI port (same HDMI address).
-pub fn plays_on(app: &App, g: &Gateway) -> bool {
-    let Some(address) = g.state.as_ref().and_then(|s| s.bus.physical_address.clone()) else { return false };
-    crate::audio::hdmi::output_addresses(app).contains(&address)
-}
-
-/// Rules of a link with `auto`: open the session on connect and play, close it on
-/// disconnect and after long silence. On the board's own HDMI port the receiver selects the
-/// board (System Audio with its address), or the TV does when there is no receiver. On
-/// another port only the receiver turns on, to the input set by hand.
-fn auto_rules(app: &App, link: &Link) -> Vec<Rule> {
-    let Some(g) = gateway(app, &link.gateway) else { return Vec::new() };
-    let has = |id: &str| g.devices.as_ref().is_some_and(|d| d.devices.iter().any(|x| x.id == id));
-    let on = |device: &str| Target { device: device.into(), power: Some("on".into()), ..Default::default() };
-    let targets = match (plays_on(app, &g), has("audio")) {
-        (true, true) => vec![Target { system_audio: Some("on".into()), ..on("audio") }],
-        (true, false) if has("tv") => {
-            vec![on("tv"), Target { device: "bus".into(), source: Some("board".into()), ..Default::default() }]
-        }
-        (false, true) => vec![Target { audio_input: link.audio_input.map(|n| format!("input:{n}")), ..on("audio") }],
-        _ => return Vec::new(),
-    };
-    let rule = |when: &str, action: Action, delay_secs: u64| Rule {
-        when: when.into(),
-        source: any(),
-        delay_secs,
-        action,
-        session: Some(AUTO_SESSION.into()),
-        restore: (action == Action::SessionEnd).then_some(true),
-        targets: if action == Action::SessionStart { targets.clone() } else { Vec::new() },
-    };
-    vec![
-        rule("phone_connected", Action::SessionStart, 0),
-        rule("playing", Action::SessionStart, 0),
-        rule("phone_disconnected", Action::SessionEnd, 0),
-        rule("idle", Action::SessionEnd, AUTO_IDLE_SECS),
-    ]
-}
-
 impl Link {
-    /// TV remote keys: set by hand, or the TV's with `auto`.
+    /// TV remote keys: set by hand, or the TV's with `tv_keys`.
     fn remote_device(&self) -> Option<&str> {
-        self.remote_keys.as_ref().map(|r| r.device.as_str()).or(self.auto.then_some("tv"))
+        self.remote_keys.as_ref().map(|r| r.device.as_str()).or(self.tv_keys.then_some("tv"))
     }
 
-    /// Volume keys: set by hand, or the gateway's virtual audio system with `auto`.
+    /// Volume keys: set by hand, or the port's virtual audio system with `tv_keys`.
     fn volume_device(&self) -> Option<&str> {
-        self.volume_keys.as_deref().or(self.auto.then_some("board_audio"))
+        self.volume_keys.as_deref().or(self.tv_keys.then_some("board_audio"))
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Rule {
-    /// playing, idle, phone_connected or phone_disconnected.
-    pub when: String,
-    /// `playing` only: bluetooth, network or any.
-    #[serde(default = "any")]
-    pub source: String,
-    /// `idle`: seconds of silence first. For `session.end` the gateway waits, so playing
-    /// again in the meantime cancels the restore.
-    #[serde(default)]
-    pub delay_secs: u64,
-    pub action: Action,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restore: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub targets: Vec<Target>,
-}
-
-fn any() -> String {
-    "any".into()
 }
 
 /// A list where entries that do not parse (a typo, a newer version) are dropped with a
-/// warning, so one bad rule never makes the whole config.json unreadable.
+/// warning, so one bad link never makes the whole file unreadable.
 pub fn lenient<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -240,7 +153,7 @@ pub struct RemoteKeys {
 
 /// One HDMI port with TV control.
 #[derive(Clone, Debug, Serialize)]
-pub struct Gateway {
+pub struct Port {
     pub info: Info,
     pub online: bool,
     pub devices: Option<Devices>,
@@ -252,7 +165,7 @@ pub struct Gateway {
 /// The HDMI ports with TV control.
 pub trait TvPorts: Send + Sync {
     /// The running ports, by node.
-    fn ports(&self) -> Vec<Gateway>;
+    fn ports(&self) -> Vec<Port>;
     /// Run a command on the port with this node.
     fn run(&self, node: &str, cmd: Command) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send>>;
     /// Events of every port, with the port's node.
@@ -260,14 +173,10 @@ pub trait TvPorts: Send + Sync {
 }
 
 /// The ports, with the last error of each.
-pub fn gateways(app: &App) -> Vec<Gateway> {
+pub fn ports(app: &App) -> Vec<Port> {
     let Some(tv) = app.link.tv.get() else { return Vec::new() };
     let errors = app.link.last_errors.lock().unwrap();
-    tv.ports().into_iter().map(|g| Gateway { last_error: errors.get(&g.info.node).cloned(), ..g }).collect()
-}
-
-fn gateway(app: &App, node: &str) -> Option<Gateway> {
-    gateways(app).into_iter().find(|g| g.info.node == node)
+    tv.ports().into_iter().map(|p| Port { last_error: errors.get(&p.info.node).cloned(), ..p }).collect()
 }
 
 pub fn node(app: &App) -> String {
@@ -331,20 +240,20 @@ fn origin_of(source: Source) -> &'static str {
 
 /// Remote keys control playback; volume keys change the volume of the port's player. Remote
 /// keys only while a phone plays or is paused there: otherwise the TV keeps them for itself.
-fn on_event(app: &App, gateway: &str, e: &Event) {
+fn on_event(app: &App, port: &str, e: &Event) {
     let (Some(device), Some(key)) = (&e.device, &e.key) else { return };
     if e.kind != "key" || e.origin.as_deref() == Some(&node(app)) {
         return;
     }
-    let on_player = port_player(app, gateway).unwrap_or_default();
-    trigger(app, RuleEvent::RemoteKey, &on_player, None, key, &format!("cec:{gateway}"));
-    let Some(link) = links(app).into_iter().find(|l| l.gateway == gateway) else { return };
-    let Some(player) = port_player(app, gateway) else { return };
+    let on_player = port_player(app, port).unwrap_or_default();
+    trigger(app, RuleEvent::RemoteKey, &on_player, None, key, &format!("cec:{port}"));
+    let Some(link) = links(app).into_iter().find(|l| l.port == port) else { return };
+    let Some(player) = port_player(app, port) else { return };
     if link.volume_device() == Some(device.as_str()) {
         return volume_key(app, &player, key);
     }
     let keys =
-        link.remote_keys.as_ref().map(|r| r.keys.clone()).unwrap_or_else(|| AUTO_KEYS.map(String::from).to_vec());
+        link.remote_keys.as_ref().map(|r| r.keys.clone()).unwrap_or_else(|| MEDIA_KEYS.map(String::from).to_vec());
     let wanted = link.remote_device() == Some(device.as_str()) && keys.contains(key);
     // Media keys reach the phone; DLNA playback has its own controller.
     let phones = app.phones_player();
@@ -398,8 +307,7 @@ pub async fn listen(app: Arc<App>) {
     }
 }
 
-/// Watches each player's playback and the phones; runs the rules of the ports of a player
-/// when its playback changes, and of the phones' player when a phone comes or goes.
+/// Watches each player's playback and the phones, and publishes their changes as Triggers.
 pub async fn run(app: Arc<App>) {
     let mut rx = app.changed.subscribe();
     // By player: its playback, and the source that played last.
@@ -421,12 +329,9 @@ pub async fn run(app: Arc<App>) {
                 last_source = source;
             }
             if now != before {
-                *app.link.playback_changes.lock().unwrap().entry(id.clone()).or_default() += 1;
                 if now == "playing" {
-                    fire(&app, &ports, &id, "playing", Some(source));
                     trigger(&app, RuleEvent::Playing, &id, Some(source), "", origin_of(source));
                 } else if before == "playing" {
-                    fire(&app, &ports, &id, "idle", Some(last_source));
                     trigger(&app, RuleEvent::Stopped, &id, Some(last_source), "", origin_of(last_source));
                 }
             }
@@ -436,13 +341,6 @@ pub async fn run(app: Arc<App>) {
         if phone != last_phone {
             let event = if phone { RuleEvent::PhoneConnected } else { RuleEvent::PhoneDisconnected };
             trigger(&app, event, &app.phones_player().id, Some(Source::Bluetooth), "", "bluetooth");
-            fire(
-                &app,
-                &ports,
-                &app.phones_player().id,
-                if phone { "phone_connected" } else { "phone_disconnected" },
-                None,
-            );
             last_phone = phone;
         }
         report_volumes(&app, &ports, &mut shown);
@@ -450,66 +348,35 @@ pub async fn run(app: Arc<App>) {
 }
 
 /// Remote keys that control playback.
-const AUTO_KEYS: [&str; 5] = ["play", "pause", "stop", "next", "previous"];
+const MEDIA_KEYS: [&str; 5] = ["play", "pause", "stop", "next", "previous"];
 
 /// Show every port's volume on its TV now, e.g. when TV volume keys were just turned on.
 pub fn show_volumes(app: &Arc<App>) {
     report_volumes(app, &ports_now(app), &mut BTreeMap::new());
 }
 
-/// The gateway's virtual audio system shows the volume of the port's player on the TV. Only
+/// The port's virtual audio system shows the volume of the port's player on the TV. Only
 /// volumes that differ from `shown` (by port) are sent.
 fn report_volumes(app: &Arc<App>, ports: &BTreeMap<String, PortNow>, shown: &mut BTreeMap<String, u8>) {
     let cfg = app.cfg();
     for link in links(app) {
         let Some(device) = link.volume_device().map(String::from) else { continue };
-        let Some(port) = ports.get(&link.gateway) else { continue };
-        // Only to a device the gateway has (a port without the virtual audio system has none).
-        if !port.gateway.devices.as_ref().is_some_and(|d| d.devices.iter().any(|x| x.id == device)) {
+        let Some(port) = ports.get(&link.port) else { continue };
+        // Only to a device the port has (a port without the virtual audio system has none).
+        if !port.port.devices.as_ref().is_some_and(|d| d.devices.iter().any(|x| x.id == device)) {
             continue;
         }
         let Some(volume) = port.player.as_deref().and_then(|p| players::volume(&cfg.audio, p)) else {
             continue;
         };
-        if shown.insert(link.gateway.clone(), volume) == Some(volume) {
+        if shown.insert(link.port.clone(), volume) == Some(volume) {
             continue;
         }
         let target = Target { device, volume: Some(crate::cec::messages::Volume::Level(volume)), ..Default::default() };
         let mut cmd = Command::new(id(), node(app), Action::Apply);
         cmd.reply = false;
         cmd.targets.push(target);
-        send(app, &link.gateway, cmd, None);
-    }
-}
-
-/// Run the rules for `when` on the ports of `player`.
-fn fire(app: &Arc<App>, ports: &BTreeMap<String, PortNow>, player: &str, when: &str, source: Option<Source>) {
-    let of_player = |l: &Link| ports.get(&l.gateway).and_then(|p| p.player.as_deref()) == Some(player);
-    for link in links(app).into_iter().filter(of_player) {
-        let auto = if link.auto { auto_rules(app, &link) } else { Vec::new() };
-        for rule in link.rules.iter().chain(&auto).filter(|r| r.when == when) {
-            let source_ok = match (rule.source.as_str(), source) {
-                ("bluetooth", Some(s)) => s == Source::Bluetooth,
-                ("network", Some(s)) => s == Source::Network,
-                _ => true,
-            };
-            if !source_ok {
-                continue;
-            }
-            let mut cmd = Command::new(id(), node(app), rule.action);
-            cmd.session = rule.session.clone();
-            cmd.restore = rule.restore;
-            cmd.targets = rule.targets.clone();
-            // The gateway delays a restore itself (and cancels it when playback starts again).
-            let local_delay = if rule.action == Action::SessionEnd {
-                cmd.delay_secs = Some(rule.delay_secs);
-                0
-            } else {
-                rule.delay_secs
-            };
-            log::info!("link {}: {when} -> {:?}", link.gateway, rule.action);
-            send(app, &link.gateway, cmd, (local_delay > 0).then_some((local_delay, player)));
-        }
+        send(app, &link.port, cmd);
     }
 }
 
@@ -520,32 +387,24 @@ fn id() -> String {
     )
 }
 
-/// Run a command on a port; with `delay` (seconds, player) only if that player's playback did
-/// not change meanwhile (pause, play, pause again restarts the wait).
-fn send(app: &Arc<App>, gateway: &str, cmd: Command, delay: Option<(u64, &str)>) {
+/// Run a command on a port.
+fn send(app: &Arc<App>, port: &str, cmd: Command) {
     let Some(tv) = app.link.tv.get().cloned() else { return };
-    let delay = delay.map(|(secs, player)| (secs, player.to_string(), playback_changes(app, player)));
-    let (gateway, app) = (gateway.to_string(), app.clone());
+    let (port, app) = (port.to_string(), app.clone());
     tokio::spawn(async move {
-        if let Some((secs, player, changes)) = delay {
-            tokio::time::sleep(Duration::from_secs(secs)).await;
-            if playback_changes(&app, &player) != changes {
-                return;
-            }
-        }
         let wants_reply = cmd.reply;
-        let Some(reply) = tv.run(&gateway, cmd).await else {
-            return log::debug!("link {gateway}: port not found");
+        let Some(reply) = tv.run(&port, cmd).await else {
+            return log::debug!("TV link {port}: port not found");
         };
         if wants_reply {
-            record(&app, &gateway, &reply);
+            record(&app, &port, &reply);
             app.notify();
         }
     });
 }
 
 /// Keep the failures of a reply for the web page.
-fn record(app: &App, gateway: &str, reply: &Reply) {
+fn record(app: &App, port: &str, reply: &Reply) {
     let failed: Vec<String> = reply
         .results
         .iter()
@@ -554,16 +413,16 @@ fn record(app: &App, gateway: &str, reply: &Reply) {
         .collect();
     let mut errors = app.link.last_errors.lock().unwrap();
     if failed.is_empty() {
-        errors.remove(gateway);
+        errors.remove(port);
     } else {
-        errors.insert(gateway.to_string(), failed.join("; "));
+        errors.insert(port.to_string(), failed.join("; "));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cec::messages::{Device, Role};
+    use crate::cec::messages::Device;
     use std::sync::Mutex;
 
     /// TV ports that keep the commands they get.
@@ -573,20 +432,17 @@ mod tests {
     }
 
     impl TvPorts for FakePorts {
-        fn ports(&self) -> Vec<Gateway> {
+        fn ports(&self) -> Vec<Port> {
             let info = Info {
                 app: "mediadeck-tv".into(),
-                role: Role::Gateway,
                 node: "tv1".into(),
                 base: "mediadeck/tv1".into(),
                 name: "Living room".into(),
                 version: String::new(),
-                peer_api: crate::cec::messages::PEER_API,
                 url: String::new(),
-                host: String::new(),
             };
             let devices = self.devices.iter().map(|id| Device { id: id.to_string(), ..Default::default() }).collect();
-            vec![Gateway { info, online: true, devices: Some(Devices { devices }), state: None, last_error: None }]
+            vec![Port { info, online: true, devices: Some(Devices { devices }), state: None, last_error: None }]
         }
 
         fn run(&self, node: &str, cmd: Command) -> Pin<Box<dyn Future<Output = Option<Reply>> + Send>> {
@@ -621,7 +477,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn the_tv_shows_the_volume() {
-        let link = Link { gateway: "tv1".into(), auto: true, ..Default::default() };
+        let link = Link { port: "tv1".into(), tv_keys: true, ..Default::default() };
         let (app, ports) = app_with(link, vec!["board_audio"]);
         app.set_volume(40, true);
         show_volumes(&app);
@@ -632,7 +488,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn no_volume_for_a_port_without_the_device() {
-        let link = Link { gateway: "tv1".into(), auto: true, ..Default::default() };
+        let link = Link { port: "tv1".into(), tv_keys: true, ..Default::default() };
         let (app, ports) = app_with(link, vec!["tv"]);
         show_volumes(&app);
         assert!(sent(&ports).await.is_empty());
@@ -640,7 +496,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn tv_volume_keys_change_the_volume() {
-        let link = Link { gateway: "tv1".into(), volume_keys: Some("board_audio".into()), ..Default::default() };
+        let link = Link { port: "tv1".into(), volume_keys: Some("board_audio".into()), ..Default::default() };
         let (app, _ports) = app_with(link, vec!["board_audio"]);
         app.set_volume(50, true);
         let key = |k: &str| Event {
@@ -657,46 +513,11 @@ mod tests {
         assert_eq!(app.volume(), 55);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn rules_run_on_the_port_when_playback_starts() {
-        let rule = Rule {
-            when: "playing".into(),
-            source: any(),
-            delay_secs: 0,
-            action: Action::SessionStart,
-            session: Some("music".into()),
-            restore: None,
-            targets: vec![Target { device: "audio".into(), power: Some("on".into()), ..Default::default() }],
-        };
-        let link = Link { gateway: "tv1".into(), rules: vec![rule], ..Default::default() };
-        let (app, ports) = app_with(link, vec!["audio"]);
-        let phones = app.phones_player().id.clone();
-        let now = ports_now(&app);
-        fire(&app, &now, &phones, "playing", Some(Source::Bluetooth));
-        fire(&app, &now, &phones, "idle", Some(Source::Bluetooth));
-        fire(&app, &now, "another_player", "playing", Some(Source::Network));
-        let commands = sent(&ports).await;
-        assert_eq!(commands.len(), 1, "only the rules of the port's own player");
-        assert_eq!((commands[0].0.as_str(), commands[0].1.action), ("tv1", Action::SessionStart));
-    }
-
     #[test]
-    fn rule_config_round_trip() {
-        let text = r#"{"gateway":"mediadeck_tv_ab12cd34","rules":[
-            {"when":"playing","action":"session.start","session":"speaker-main","targets":[{"device":"audio","power":"on"}]},
-            {"when":"idle","delay_secs":30,"action":"session.end","session":"speaker-main","restore":true}],
-            "remote_keys":{"device":"tv","keys":["play","pause"]}}"#;
+    fn a_link_round_trips() {
+        let text = r#"{"port":"mediadeck_tv_ab12cd34","tv_keys":true,"remote_keys":{"device":"tv","keys":["play"]}}"#;
         let link: Link = serde_json::from_str(text).unwrap();
-        assert_eq!(link.rules[0].source, "any");
-        assert_eq!(link.rules[1].action, Action::SessionEnd);
+        assert_eq!((link.port.as_str(), link.tv_keys), ("mediadeck_tv_ab12cd34", true));
         assert_eq!(serde_json::from_str::<Link>(&serde_json::to_string(&link).unwrap()).unwrap(), link);
-    }
-
-    #[test]
-    fn a_bad_rule_is_dropped_not_the_config() {
-        let text =
-            r#"{"gateway":"g","rules":[{"when":"playing","action":"teleport"},{"when":"idle","action":"apply"}]}"#;
-        let link: Link = serde_json::from_str(text).unwrap();
-        assert_eq!(link.rules.len(), 1);
     }
 }

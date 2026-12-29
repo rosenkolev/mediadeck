@@ -1,15 +1,18 @@
 # TV control on this board only
 
-The sound and the TV control used to be two apps that found each other over MQTT, so a speaker
-could control a TV on another host. MediaDeck controls only the TVs on its own HDMI ports: the
-sound's rules ("when a phone plays, turn the receiver on") and the TV's keys reach each other by
-direct calls inside one program, through `TvPorts`. This drops the discovery, the timeouts and the
-broker outages between the two parts, and the link works without an MQTT broker.
+MediaDeck controls only the TVs on its own HDMI ports. The sound and the TV keys reach each other
+by direct calls inside one program, through `TvPorts`, and the Rules start Activities on the
+ports directly. There is no discovery of other hosts, no timeouts and no broker outages between
+the parts, and it works without an MQTT broker.
+
+## Considered options
+
+- **Control a TV on another host over MQTT.** A speaker in one room could turn on the TV of
+  another board. It needs discovery, timeouts and a broker, for a setup few homes have.
 
 ## Consequences
 
-- Each HDMI port still offers its own MQTT `cmd` topic, so Home Assistant and scripts can control
-  it. The peer protocol stays for that topic only: its messages are in `cec/messages.rs`, its
-  topics in `mqtt/peerlink.rs`. Ports no longer announce themselves to peers.
-- A MediaDeck cannot control the TV of another MediaDeck. Adding that back means a new
-  transport behind `TvPorts`, not a change to the rules.
+- Each HDMI port offers its own MQTT `cmd` topic, so Home Assistant and scripts can control it.
+  Its messages are in `cec/messages.rs`, its topics in `mqtt/commands.rs`.
+- A MediaDeck cannot control the TV of another MediaDeck. Adding that means a new transport
+  behind `TvPorts`, not a change to the Rules.

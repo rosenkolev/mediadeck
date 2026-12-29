@@ -8,9 +8,8 @@ hub of the living room, for Home Assistant. Phones play to it over Bluetooth, Ho
 and Music Assistant over DLNA. It shows photos and videos on the TV, and turns the TV and the
 receiver on and off over HDMI-CEC. Everything runs in one container, with one web page.
 
-MediaDeck replaces [bluetooth-to-speaker](https://github.com/rosenkolev/bluetooth-to-speaker)
-and [bluetooth-to-hdmi-cec](https://github.com/rosenkolev/bluetooth-to-hdmi-cec). It is a work in
-progress: there is no release yet. [The plan](docs/plan.md) says what comes next.
+MediaDeck is a work in progress: there is no release yet. [The plan](docs/plan.md) says what
+comes next.
 
 ## Features
 
@@ -77,17 +76,6 @@ Then open `http://<board>:8780` and press **Pair new phone**. For Home Assistant
 (and the login) in the compose file; set `WEB_PASSWORD` to protect the page. Every setting is in
 [configuration](docs/configuration.md). With a host firewall, open TCP 8780 and UDP 1900: see
 [troubleshooting](docs/troubleshooting.md#the-web-ui-does-not-open-from-other-devices).
-
-## Moving from the old apps
-
-1. Stop bluetooth-to-speaker and bluetooth-to-hdmi-cec, and keep their data folders.
-2. To keep the Home Assistant entities, copy their ids into MediaDeck's data folder before its
-   first start: the speaker's `uid` to `audio/uid`, and each port's `uid` and `devices.json`
-   (bluetooth-to-hdmi-cec's folder per port, such as `fde80000.hdmi/`) to `cec/<port>/`.
-3. Start MediaDeck, and set the outputs and the HDMI ports on the page again: the old settings
-   files are not read.
-
-Phones stay paired: pairings live in the host's BlueZ.
 
 ## Documentation
 

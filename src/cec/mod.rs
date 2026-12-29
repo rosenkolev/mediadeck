@@ -1,4 +1,4 @@
-//! HDMI-CEC: one gateway per HDMI port, with its devices, commands, sessions and vendor quirks.
+//! HDMI-CEC: each HDMI port, with its devices, commands, sessions and vendor quirks.
 pub mod activities;
 pub mod bus;
 pub mod catalog;

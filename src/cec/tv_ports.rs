@@ -1,6 +1,6 @@
 //! The HDMI ports as the sound's TV link sees them.
 
-use crate::audio::tv_link::{Gateway, TvPorts};
+use crate::audio::tv_link::{Port, TvPorts};
 use crate::cec::messages::{Command, Event, Reply};
 use crate::cec::port::HdmiPort;
 use std::future::Future;
@@ -11,13 +11,13 @@ use tokio::sync::broadcast::error::RecvError;
 pub struct LocalPorts(pub Vec<Arc<HdmiPort>>);
 
 impl TvPorts for LocalPorts {
-    fn ports(&self) -> Vec<Gateway> {
+    fn ports(&self) -> Vec<Port> {
         self.0
             .iter()
             .filter(|hdmi| hdmi.running())
             .map(|hdmi| {
                 let model = hdmi.model.lock().unwrap();
-                Gateway {
+                Port {
                     info: hdmi.info(),
                     online: hdmi.bus.is_up(),
                     devices: Some(hdmi.shown(model.catalog()).0),

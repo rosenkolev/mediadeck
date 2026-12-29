@@ -1,7 +1,7 @@
 //! MediaDeck: sound, screen and TV for a Linux board.
 //!
-//! One process: the sound (Bluetooth speaker, DLNA, sound cards) and TV control (HDMI-CEC, one
-//! gateway per HDMI port) share one settings file, one web page and one MQTT connection.
+//! One process: the sound (Bluetooth speaker, DLNA, sound cards) and TV control (HDMI-CEC, on
+//! every HDMI port) share one settings file, one web page and one MQTT connection.
 //! `main.rs` reads the real board with [`board`] and calls [`run`]; the whole-program tests
 //! call [`run`] with their own [`Start`].
 

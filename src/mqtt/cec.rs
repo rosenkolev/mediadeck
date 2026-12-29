@@ -1,11 +1,11 @@
-//! MQTT: commands on `<base>/cmd` (the peer protocol, design section 3) and Home Assistant
+//! MQTT: commands on `<base>/cmd` (`mqtt::commands`) and Home Assistant
 //! discovery (section 9).
 
 use crate::cec::catalog::BUS;
 use crate::cec::messages::{Action, Command, Target};
 use crate::cec::port::{HdmiPort, Level};
+use crate::mqtt::commands::RepeatFilter;
 use crate::mqtt::hub::{Link, Note};
-use crate::mqtt::peerlink::RepeatFilter;
 use rumqttc::QoS;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -64,8 +64,8 @@ pub fn leave(app: &HdmiPort) {
     });
 }
 
-/// A port that is turned off: remove what an earlier run left on the broker (its old
-/// peer announcement, state and Home Assistant entities).
+/// A port that is turned off: remove what an earlier run left on the broker (its
+/// state and Home Assistant entities).
 pub async fn retire(app: Arc<HdmiPort>) {
     let Some(hub) = app.mqtt().hub.get().cloned() else { return };
     let (link, mut notes) = hub.join();
@@ -92,10 +92,8 @@ pub async fn retire(app: Arc<HdmiPort>) {
     }
     if connected {
         let base = app.base().to_string();
-        let topics = [crate::mqtt::peerlink::discovery_topic(app.node())]
-            .into_iter()
-            .chain(["availability", "state", "devices", "problems"].map(|t| format!("{base}/{t}")))
-            .chain(found);
+        let topics =
+            ["availability", "state", "devices", "problems"].map(|t| format!("{base}/{t}")).into_iter().chain(found);
         for topic in topics {
             link.publish(topic, QoS::AtLeastOnce, true, "").await;
         }
@@ -111,8 +109,6 @@ async fn announce(app: &HdmiPort, client: &Link, prefix: &str) {
     client.subscribe(format!("{base}/cmd"), QoS::AtLeastOnce).await;
     client.subscribe(format!("{base}/ha/#"), QoS::AtMostOnce).await;
     client.subscribe(own_discovery(app, prefix), QoS::AtMostOnce).await;
-    // Older versions announced the port to peers: clear that retained message.
-    client.publish(crate::mqtt::peerlink::discovery_topic(app.node()), QoS::AtLeastOnce, true, "").await;
     client.publish(format!("{base}/availability"), QoS::AtLeastOnce, true, "online").await;
     // A restarted broker may have lost the retained topics.
     let state = serde_json::to_string(&app.state()).unwrap_or_default();
@@ -159,7 +155,7 @@ fn on_publish(
             Ok(c) => c,
             Err(e) => return log::warn!("bad command: {e}"),
         };
-        if !crate::mqtt::peerlink::valid_node(&cmd.from) || !repeats.first(&cmd.from, &cmd.id, Instant::now()) {
+        if !crate::mqtt::commands::valid_node(&cmd.from) || !repeats.first(&cmd.from, &cmd.id, Instant::now()) {
             return;
         }
         if cmd.expired() {
@@ -170,7 +166,7 @@ fn on_publish(
             let (from, wants_reply) = (cmd.from.clone(), cmd.reply);
             let reply = crate::cec::command::execute(&app, cmd).await;
             if wants_reply {
-                let topic = crate::mqtt::peerlink::reply_topic(app.base(), &from);
+                let topic = crate::mqtt::commands::reply_topic(app.base(), &from);
                 let _ = client
                     .publish(topic, QoS::AtLeastOnce, false, serde_json::to_string(&reply).unwrap_or_default())
                     .await;
@@ -350,7 +346,7 @@ pub async fn forget(app: &HdmiPort, device: &crate::cec::messages::Device) {
 }
 
 /// HA discovery messages. `unique_id` is `<node>_<device>_<capability>`: it never changes,
-/// so entity ids and automations survive restarts and unplugged devices (design section 4).
+/// so entity ids and automations survive restarts and unplugged devices.
 /// Without `cec.mqtt_controls` only entities that show state are offered.
 fn discovery(
     app: &HdmiPort,
@@ -362,10 +358,10 @@ fn discovery(
     let controls = app.port().mqtt_controls;
     let state = format!("{base}/state");
     let board = app.mqtt().hub.get().map(|h| h.availability().to_string()).unwrap_or_default();
-    let gateway_name = app.name();
-    let gateway = json!({
+    let port_name = app.name();
+    let port_device = json!({
         "identifiers": [node],
-        "name": gateway_name,
+        "name": port_name,
         "manufacturer": "MediaDeck",
         "model": "TV control",
         "sw_version": crate::VERSION,
@@ -375,7 +371,7 @@ fn discovery(
     for d in &catalog.devices {
         let dev_ref = format!("devices['{}']", d.id);
         let device = if d.id == BUS {
-            gateway.clone()
+            port_device.clone()
         } else {
             json!({
                 "identifiers": [format!("{node}_{}", d.id)],
@@ -396,9 +392,9 @@ fn discovery(
                 { "topic": state, "value_template": format!("{{{{ 'online' if value_json.{dev_ref}.online else 'offline' }}}}") },
             ])
         };
-        // Entity ids from names: the bus is named after the gateway, and devices on HDMI 2 and
+        // Entity ids from names: the bus is named after the port, and devices on HDMI 2 and
         // up get the port, so two ports that see the same TV never ask for the same id.
-        let label = if d.id == BUS { gateway_name.as_str() } else { d.name.as_str() };
+        let label = if d.id == BUS { port_name.as_str() } else { d.name.as_str() };
         let label = if slug(label).is_empty() { d.id.as_str() } else { label };
         let port = if app.hdmi() > 0 && d.id != BUS { format!("hdmi{}_", app.hdmi() + 1) } else { String::new() };
         let mut entity = |component: &str, cap: &str, name: &str, extra: Value| {

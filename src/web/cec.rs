@@ -16,7 +16,7 @@ use serde_json::json;
 use std::convert::Infallible;
 use std::sync::Arc;
 
-/// The HDMI ports, each with its gateway, and the one that handles pairing.
+/// The HDMI ports, and the one that handles pairing.
 struct Board {
     hdmi_ports: Vec<Arc<HdmiPort>>,
     main: Arc<HdmiPort>,
@@ -175,7 +175,7 @@ async fn events(State(app): State<Arc<HdmiPort>>) -> Sse<impl Stream<Item = Resu
 }
 
 async fn command(State(app): State<Arc<HdmiPort>>, Json(cmd): Json<crate::cec::messages::Command>) -> Response {
-    if !crate::mqtt::peerlink::valid_node(&cmd.from) {
+    if !crate::mqtt::commands::valid_node(&cmd.from) {
         return (StatusCode::BAD_REQUEST, "from must be [a-z0-9_-]{1,64}").into_response();
     }
     Json(crate::cec::command::execute(&app, cmd).await).into_response()

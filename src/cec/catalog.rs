@@ -1,4 +1,4 @@
-//! What the gateway knows about the bus: devices with stable ids, their capabilities and
+//! What an HDMI port knows about the bus: devices with stable ids, their capabilities and
 //! live state. Turns received CEC messages into events. Pure: no I/O.
 
 use crate::cec::messages::{Cap, Capabilities, Choice, Confidence, Event, KeysCap, Options, VolumeCap};
@@ -70,7 +70,7 @@ pub(crate) struct Expect {
 pub struct Learned {
     pub sources: Vec<Choice>,
     pub audio_inputs: Vec<Choice>,
-    /// Last valid physical address, used while the TV is off (design section 6).
+    /// Last valid physical address, used while the TV is off.
     #[serde(default)]
     pub last_phys: Option<u16>,
 }
@@ -92,7 +92,7 @@ pub struct Model {
     /// Physical address of the active source, when known.
     pub source: Option<u16>,
     pub board_active: bool,
-    /// The physical address was set by the gateway (TV off), not read from EDID.
+    /// The physical address was set by the port (TV off), not read from EDID.
     pub phys_substituted: bool,
     pub(crate) expects: Vec<Expect>,
     /// Structural change since the last catalog publish.
@@ -156,7 +156,7 @@ impl Model {
         self.devices.get(id).and_then(|d| d.live.la)
     }
 
-    /// Bind a probed logical address to a stable device id (design section 4).
+    /// Bind a probed logical address to a stable device id.
     pub fn bind(&mut self, f: Found) -> String {
         let kind = kind_of(f.la).to_string();
         let fingerprint = match &f.osd_name {
@@ -353,7 +353,7 @@ impl Model {
                 Some(id) => self.set_power(&id, "standby", 1), // seen in monitor mode
                 None => Vec::new(),
             },
-            // Turning on, until a power report confirms it (design 7.4).
+            // Turning on, until a power report confirms it.
             IMAGE_VIEW_ON | TEXT_VIEW_ON => self.set_power("tv", "transition", 1),
             ACTIVE_SOURCE | SET_STREAM_PATH | ROUTING_INFORMATION => self.set_source(phys_param(p)),
             ROUTING_CHANGE if p.len() >= 4 => self.set_source(phys_param(&p[2..])),
@@ -676,7 +676,7 @@ fn baseline(kind: &str) -> Capabilities {
     }
 }
 
-/// The virtual audio system (design 8.6).
+/// The virtual audio system.
 pub fn board_audio() -> Dev {
     Dev {
         id: BOARD_AUDIO.into(),

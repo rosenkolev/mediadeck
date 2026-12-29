@@ -11,8 +11,6 @@ export const store = (() => {
   const SOUND_POLL_MS = 1500, TV_POLL_MS = 5000, CHECK_WAIT_MS = 2500, SAVED_MS = 4000, EVENT_BURST_MS = 300, LOG_LINES = 200;
   // Not a TV or receiver: the bus itself, and the board's own sound system.
   const HIDDEN_DEVICES = ["bus", "board_audio"];
-  // Rules an earlier page wrote for "Turn on and switch to this board"; rules edited by hand stay.
-  const managed = (r) => ["idle", "phone_connected", "phone_disconnected"].includes(r.when) || (r.when === "playing" && (r.source || "any") === "any");
 
   const board = {
     sound: null, // the sound state (api/state)
@@ -20,7 +18,7 @@ export const store = (() => {
     tv: null, // TV control (tv/api/ports); null without an HDMI-CEC adapter
     ports: {}, // by port id (cecN): { snap, cfg }
     phones: [], // paired phones, with their keyboard flag (tv/api/phones)
-    links: { links: [], gateways: [] },
+    links: { links: [], ports: [] },
   };
   // The settings as the board uses them (saved) and the forms until Save (draft), by part:
   // "m" the Modules' switches, "a" the sound, "b" the board's TV settings, "p:cecN" an HDMI port, "l:node" a port's link.
@@ -224,9 +222,9 @@ export const store = (() => {
     if (b) other = loaded("b", b) || other;
     other = other || !same(phones, board.phones) || !same(links, board.links);
     Object.assign(board, { phones, links });
-    for (const g of links.gateways) {
-      const link = links.links.find((l) => l.gateway === g.info.node) || { gateway: g.info.node, rules: [], auto: false };
-      other = loaded("l:" + g.info.node, link) || other;
+    for (const p of links.ports) {
+      const link = links.links.find((l) => l.port === p.info.node) || { port: p.info.node, tv_keys: false };
+      other = loaded("l:" + p.info.node, link) || other;
     }
     listen();
     if (other) notify();
@@ -319,10 +317,10 @@ export const store = (() => {
 
   // The links of the ports as the board keeps them: those not on this page stay as they are.
   function linkList(parts) {
-    const shown = parts.map((k) => draft[k].gateway);
-    const list = board.links.links.filter((l) => !shown.includes(l.gateway));
+    const shown = parts.map((k) => draft[k].port);
+    const list = board.links.links.filter((l) => !shown.includes(l.port));
     for (const l of parts.map((k) => draft[k])) {
-      if (l.auto || board.links.links.some((x) => x.gateway === l.gateway)) list.push({ ...l, rules: (l.rules || []).filter((r) => !managed(r)) });
+      if (l.tv_keys || board.links.links.some((x) => x.port === l.port)) list.push(l);
     }
     return list;
   }

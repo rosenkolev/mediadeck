@@ -1,5 +1,5 @@
 //! Phone keys: a phone acting as a Bluetooth keyboard or remote appears as an input device
-//! through the host's BlueZ; its keys become CEC remote keys (design 8.3).
+//! through the host's BlueZ; its keys become CEC remote keys.
 
 use crate::application::bluetooth::Bluetooth;
 use crate::application::discovery::Discovery;
@@ -105,8 +105,7 @@ fn keyboard_event(app: &Arc<HdmiPort>, name: &str, connected: bool) {
     app.keys_port().emit(vec![event]);
 }
 
-/// Devices listed in `hid.devices`, and Bluetooth input devices of paired phones (design
-/// 8.3). Not the host's own Bluetooth keyboards, and not the "(AVRCP)" input BlueZ creates
+/// Devices listed in `hid.devices`, and Bluetooth input devices of paired phones. Not the host's own Bluetooth keyboards, and not the "(AVRCP)" input BlueZ creates
 /// for a phone that streams to a speaker: those keys belong to the host.
 fn wanted(app: &HdmiPort, name: &str, unique: &str, bluetooth: bool, phones: &HashSet<String>) -> bool {
     if app.cfg().keys.devices.iter().any(|d| d.to_lowercase() == unique) {
@@ -165,7 +164,7 @@ fn target_for(app: &HdmiPort, code: KeyCode) -> Option<Target> {
     Some(t)
 }
 
-/// Keys a phone remote or keyboard sends, as CEC key names. Letters have no CEC key (design 8.4).
+/// Keys a phone remote or keyboard sends, as CEC key names. Letters have no CEC key.
 fn default_key(code: KeyCode) -> Option<&'static str> {
     Some(match code {
         KeyCode::KEY_UP => "up",

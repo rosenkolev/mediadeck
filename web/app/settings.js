@@ -40,7 +40,7 @@ define("settings-page", class extends Live {
         <form-field
           ?hidden=${!tv}
           f="b|name"
-          label="Gateway name"
+          label="Name on the TV"
           hint=${`In the TV's input list (first 14 characters), Home Assistant and other apps. With several HDMI ports, Home Assistant adds "HDMI N".`}
         ></form-field>
         <info-row label="Bluetooth name" hint="The adapter's name: phones see it.">

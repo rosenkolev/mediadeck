@@ -90,10 +90,9 @@ fn from_own_page(r: &Request, ingress: bool) -> Result<(), (StatusCode, &'static
     }
 }
 
-/// The page sends the password percent-encoded (header values carry only ASCII); older pages
-/// send it as typed.
+/// The page sends the password percent-encoded: header values carry only ASCII.
 fn has_password(r: &Request, password: &str) -> bool {
-    let matches = |given: &str| same(given, password) || same(percent_decode(given).trim(), password);
+    let matches = |given: &str| same(percent_decode(given).trim(), password);
     let header = r.headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     let query = r.query.into_iter().flat_map(|q| q.split('&')).filter_map(|p| p.strip_prefix("token="));
     header.is_some_and(matches) || query.map(percent_decode).any(|t| same(&t, password))

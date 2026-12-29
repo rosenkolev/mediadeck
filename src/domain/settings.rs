@@ -134,9 +134,6 @@ pub struct Audio {
     pub phones_play_on: String,
     /// Output buffer (jitter buffer) in milliseconds.
     pub latency_ms: u32,
-    /// The main volume of versions without groups: read once, to upgrade, and never saved.
-    #[serde(rename = "volume", skip_serializing)]
-    pub old_main_volume: Option<u8>,
     /// Highest volume a source may set.
     pub max_volume: u8,
     /// Resume the phone after Home Assistant or DLNA playback ends.
@@ -294,7 +291,6 @@ impl Default for Audio {
             groups: Vec::new(),
             phones_play_on: String::new(),
             latency_ms: 200,
-            old_main_volume: None,
             max_volume: 100,
             resume_bluetooth: true,
             restore_default_volumes: true,
@@ -367,9 +363,6 @@ impl Settings {
             self.name = DEFAULT_NAME.into();
         }
         self.bluetooth.sanitize();
-        if let Some(main_volume) = self.audio.old_main_volume.take() {
-            players::upgrade(&mut self.audio, main_volume.min(100), &self.name);
-        }
         let corrections = self.audio.sanitize();
         self.tv.values_mut().for_each(TvPort::sanitize);
         self.activities.sanitize();
@@ -650,16 +643,6 @@ mod tests {
         assert_eq!(s.audio.outputs[0].volume, 100);
         assert_eq!(s.bluetooth.agent, "auto");
         assert_eq!(s.tv_port("p").device_type, "playback");
-    }
-
-    #[test]
-    fn a_file_from_before_groups_is_upgraded_once() {
-        let json = r#"{"audio":{"volume":40,"outputs":[{"device":"hw:0"},{"device":"hw:1"}]}}"#;
-        let mut s: Settings = serde_json::from_str(json).unwrap();
-        s.sanitize();
-        assert_eq!(s.audio.groups.len(), 1);
-        assert_eq!(s.audio.groups[0].volume, 40);
-        assert!(serde_json::to_value(&s).unwrap()["audio"].get("volume").is_none());
     }
 
     #[test]

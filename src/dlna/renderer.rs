@@ -51,14 +51,11 @@ impl Renderers {
     }
 }
 
-/// The renderer's UPnP id. The main group, or the first output before there were groups,
-/// keeps the installation's id, so Home Assistant keeps its media player.
+/// The renderer's UPnP id: the first output's player has the installation's id, the others
+/// one made from it. Both stay the same across restarts, so Home Assistant keeps its players.
 pub fn udn(app: &App, player: &str) -> String {
-    let audio = &app.cfg().audio;
-    let main = audio.groups.iter().any(|g| g.id == players::MAIN_GROUP);
-    let first = audio.outputs.first().map(|o| players::output_id(&o.device));
-    let keeps_id = player == players::MAIN_GROUP || (!main && first.as_deref() == Some(player));
-    if keeps_id {
+    let first = app.cfg().audio.outputs.first().map(|o| players::output_id(&o.device));
+    if first.as_deref() == Some(player) {
         return format!("uuid:{}", app.uid());
     }
     derived_udn(app.uid(), player)

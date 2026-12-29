@@ -238,18 +238,12 @@ fn connector_for_eld(eld: &[u8]) -> Option<(String, Vec<u8>)> {
 }
 
 /// HDMI addresses ("1.3.0.0") by output device, from the EDIDs learned while the outputs
-/// played. The same address as the gateway's on that port.
+/// played. The same address as the HDMI port's own.
 pub fn learned_addresses(app: &App) -> HashMap<String, String> {
     load_learned(app)
         .into_iter()
         .filter_map(|(device, l)| Some((device, physical_address(&from_hex(&l.edid)?)?)))
         .collect()
-}
-
-/// HDMI addresses of the ports the enabled outputs play on.
-pub fn output_addresses(app: &App) -> Vec<String> {
-    let learned = learned_addresses(app);
-    app.cfg().audio.outputs.iter().filter(|o| o.enabled).filter_map(|o| learned.get(&o.device).cloned()).collect()
 }
 
 /// The physical address in an EDID: the HDMI vendor block (IEEE OUI 00-0C-03) of a

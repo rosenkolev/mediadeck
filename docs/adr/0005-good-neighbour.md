@@ -12,11 +12,10 @@ Plugin follows four rules:
 3. **Hold a shared device only while using it.**
 4. **Leave devices usable after a stop or a crash:** CEC addresses released, sound cards closed.
 
-This is a deliberate step back from what the two older apps did. They switched the Bluetooth
-adapter off and on before pairing, cleared a CEC port's addresses before claiming it, and told the
-user to remove PulseAudio's Bluetooth module. Each of these makes something work for MediaDeck
-and breaks it for others: Home Assistant's BLE sensors, its HDMI-CEC integration, a desktop's
-headphones.
+Taking would often be simpler: switching the Bluetooth adapter off and on before pairing,
+clearing a CEC port's addresses before claiming it, telling the user to remove PulseAudio's
+Bluetooth module. Each of these makes something work for MediaDeck and breaks it for others: Home
+Assistant's BLE sensors, its HDMI-CEC integration, a desktop's headphones.
 
 ## Considered options
 

@@ -1,6 +1,6 @@
 //! The HDMI-CEC messages: devices, their state, commands, replies and events. The web page,
 //! Home Assistant, Activities and phone keys use them; MQTT carries them on a port's topics
-//! (`mqtt::peerlink`, [ADR 0002](../../docs/adr/0002-tv-control-on-this-board-only.md)).
+//! (`mqtt::commands`, [ADR 0002](../../docs/adr/0002-tv-control-on-this-board-only.md)).
 //!
 //! Only data types and small pure helpers.
 
@@ -8,36 +8,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Breaking protocol changes increase this.
-pub const PEER_API: u32 = 1;
-
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    Gateway,
-    Consumer,
-}
-
+/// What an HDMI port is: its ids, name and page.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Info {
     pub app: String,
-    pub role: Role,
     pub node: String,
     pub base: String,
     pub name: String,
     pub version: String,
-    pub peer_api: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
-    /// Machine id of the host (D-Bus `GetMachineId`): two peers with the same id run on the
-    /// same host, whatever their network addresses.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub host: String,
 }
 
 // ---------------------------------------------------------------- commands
@@ -373,7 +358,7 @@ mod tests {
 
     #[test]
     fn command_round_trip_and_defaults() {
-        let text = r#"{"id":"a1","from":"mediadeck_9a0c","action":"session.start","session":"speaker-main",
+        let text = r#"{"id":"a1","from":"mediadeck_9a0c","action":"session.start","session":"music",
             "targets":[{"device":"audio","power":"on","volume":40},{"device":"tv","key":{"key":"up","hold_ms":800}}]}"#;
         let cmd: Command = serde_json::from_str(text).unwrap();
         assert_eq!(cmd.action, Action::SessionStart);

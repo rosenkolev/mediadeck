@@ -170,10 +170,10 @@ impl Deck {
         }
     }
 
-    /// Turn on "Turn on and switch to this board" for HDMI 1, as the page does.
+    /// Turn on "TV keys control the music" for HDMI 1, as the page does.
     fn link_tv(&self) {
         let node = self.json("/tv/cec0/api/state")["info"]["node"].clone();
-        let links = serde_json::json!([{ "gateway": node, "auto": true }]);
+        let links = serde_json::json!([{ "port": node, "tv_keys": true }]);
         assert_eq!(self.send_json("PUT", "/api/links", links).0, NO_CONTENT);
     }
 
@@ -661,11 +661,12 @@ fn the_page_turns_the_receiver_up() {
 }
 
 #[test]
-fn the_receiver_turns_on_when_a_phone_connects() {
+fn a_rule_turns_the_receiver_on_when_a_phone_connects() {
     let tv = FakeTv::with_receiver();
     let deck = Deck::start_with_tv("receiver-on", &tv, Overrides::default());
     deck.tv_device("audio");
-    deck.link_tv();
+    let rules = serde_json::json!([{ "when": "phone_connected", "then": "start", "activity": "music" }]);
+    assert_eq!(deck.send_json("PUT", "/api/activities/rules", rules).0, NO_CONTENT);
     assert!(!tv.receiver_on());
     deck.pair(PIXEL, "Pixel 9");
     tv_when("the receiver turns on", || tv.receiver_on());
