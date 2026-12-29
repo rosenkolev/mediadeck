@@ -1,0 +1,39 @@
+# Home Assistant app. The version is set by the release workflow.
+name: MediaDeck
+version: "0.1.0"
+slug: mediadeck
+description: Bluetooth and DLNA speaker, photos and video on the TV, and HDMI-CEC control
+url: https://github.com/rosenkolev/mediadeck
+arch:
+  - aarch64
+  - amd64
+# Multi-arch image built by the Docker workflow for each release tag
+image: ghcr.io/rosenkolev/mediadeck
+init: false
+startup: services
+# SSDP discovery of the DLNA players needs the host network.
+host_network: true
+# The host's Bluetooth service (BlueZ).
+host_dbus: true
+# The display (/dev/dri), for photos and video.
+video: true
+# Sound cards and HDMI-CEC adapters. The Supervisor passes only devices that exist at start.
+devices:
+  - /dev/snd
+  - /dev/cec0
+  - /dev/cec1
+  - /dev/cec2
+  - /dev/cec3
+privileged:
+  - SYS_NICE
+ingress: true
+ingress_port: 8780
+panel_icon: mdi:television-play
+panel_title: MediaDeck
+services:
+  - mqtt:want
+# Only for opening the page directly on port 8780; the sidebar page never asks for it.
+options:
+  web_password: ""
+schema:
+  web_password: password?

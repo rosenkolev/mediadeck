@@ -64,12 +64,11 @@ Details and how to report a problem: [SECURITY.md](SECURITY.md).
 
 ## Install
 
-Until the first release, build the image on the board:
+### Docker
 
 ```sh
-git clone https://github.com/rosenkolev/mediadeck.git && cd mediadeck
-docker build -t ghcr.io/rosenkolev/mediadeck:latest .
-mkdir -p ~/mediadeck && cp deploy/compose.yaml ~/mediadeck/ && cd ~/mediadeck
+mkdir -p ~/mediadeck && cd ~/mediadeck
+curl -fsSLO https://raw.githubusercontent.com/rosenkolev/mediadeck/main/deploy/compose.yaml
 docker compose up -d
 ```
 
@@ -78,12 +77,22 @@ Then open `http://<board>:8780` and press **Pair new phone**. For Home Assistant
 [configuration](docs/configuration.md). With a host firewall, open TCP 8780 and UDP 1900: see
 [troubleshooting](docs/troubleshooting.md#the-web-ui-does-not-open-from-other-devices).
 
+### Home Assistant app
+
+In **Settings > Apps > App store**, open the menu, choose **Repositories** and add
+`https://github.com/rosenkolev/mediadeck`. Install **MediaDeck**, start it and open it in the
+sidebar. It connects to the Mosquitto broker app by itself. Devices plugged in later need a
+restart of the app, and phone keys don't work there: see
+[troubleshooting](docs/troubleshooting.md#home-assistant-app).
+
 ## Documentation
 
 - [Configuration](docs/configuration.md): settings, Modules, Activities and rules, environment
 - [Home Assistant](docs/home-assistant.md): DLNA players, MQTT entities, automations
 - [Hardware](docs/hardware.md): boards, outputs, HDMI-CEC, Wi-Fi and Bluetooth on one chip
 - [Troubleshooting](docs/troubleshooting.md)
+- [Test plan](docs/test-plan.md): a full run on real hardware, before a release
+- [Roadmap](docs/roadmap.md): what is still needed, and ideas
 - [Glossary](GLOSSARY.md) and [design decisions](docs/adr/)
 
 ## Development

@@ -1,0 +1,5 @@
+# Home Assistant app repository: add https://github.com/rosenkolev/mediadeck
+# in Settings > Apps > App store > Repositories.
+name: MediaDeck
+url: https://github.com/rosenkolev/mediadeck
+maintainer: Rosen Kolev

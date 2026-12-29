@@ -564,21 +564,18 @@ row of the rules table works on the board, and killing the player does not stop 
 
 ### 3. Hardware decoding on more boards
 
-- Test on the ROCK 5B+, a Raspberry Pi and an Intel PC. Pass the video devices in the compose file
-  and the Home Assistant app.
-- The System page shows the decoder in use, and why video is software-decoded when it is (done:
-  the player says which decoder GStreamer picked for each video).
-
-**Done when:** a 4K H.265 video plays without visible stutter wherever the kernel has a decoder for it.
+Skipped for now; see the [roadmap](roadmap.md#still-needed). The System page shows the decoder
+in use for each video.
 
 ### 4. Release
 
-- App store entry and Home Assistant app.
+Done: version 0.1.0 is a multi-arch image on GHCR, built, scanned and published for each
+`v*.*.*` tag, and a Home Assistant app in this repository (`repository.yaml`, `mediadeck/`).
+The release workflow sets the app's version.
 
 ### Later
 
-Plugins, with Immich first; a "process" Source that runs a program and reads its sound, as
-Snapcast does, for Spotify Connect (librespot) and AirPlay (shairport-sync) without Plugins; FCast; AirPlay through UxPlay; a web page mode in its own container (Chromium in Cage).
+Ideas and what is still needed are in the [roadmap](roadmap.md).
 
 ## Risks
 
