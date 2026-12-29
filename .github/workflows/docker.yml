@@ -1,15 +1,12 @@
 # Multi-arch image on GHCR. Each architecture builds on its own native runner (Rust under
 # QEMU takes 30+ minutes); the digests are then joined into one multi-arch image.
-# Published only for a release tag: v1.2.3 -> :1.2.3 :1.2 :1 :latest. Pull requests and
-# manual runs on a branch build without publishing.
+# Built and published only for a release tag: v1.2.3 -> :1.2.3 :1.2 :1 :latest. Pushes to
+# main and pull requests build no image.
 name: Docker
 
 on:
   push:
     tags: ["v*.*.*"]
-  pull_request:
-    paths: [Dockerfile, .dockerignore, Cargo.toml, Cargo.lock, build.rs, "src/**", "web/**"]
-  workflow_dispatch:
 
 permissions:
   contents: read
